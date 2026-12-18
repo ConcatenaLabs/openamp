@@ -1,8 +1,8 @@
-# `go build ./... && go test ./...`, the gate CLAUDE.md names, on every pull request and on main,
+# `go build ./... && go test ./...` on every pull request and on main,
 # on the Go go.mod requires (the testnet server's Go fetches that toolchain to build openampd).
 # Dependencies are vendored.
 #
-# Not run here, by design (CLAUDE.md):
+# Not run here, by design:
 # - SKIPPED (needs a real node and openampd): the integration proofs in e2e/.
 name: tests
 on:

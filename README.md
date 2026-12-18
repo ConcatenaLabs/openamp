@@ -535,28 +535,29 @@ openampd/cmd/keygen/        demo BIP340 keypair generator
 openampd/cmd/signer/        demo client-side sighash signer
 openampd/internal/server/   HTTP API, policy engine, issuance, transfers,
                             clawback, pledges, snapshots, PolicySigner seam,
-                            chain follower
+                            retired off-chain routes (retired.go), chain follower
 openampd/internal/server/frostsigner/  the FROST 2-of-3 policy-key backend
                             (DKG, signing, Member/Transport seam)
 openampd/internal/damp/     OpenDAMP policy commitment (pi), dmt-v1 tree,
                             snapshot document format
-openampd/internal/elements/ minimal Elements tx codec, taproot, sighash
-                            (golden-vectored; see tools/gen_vectors.py)
+openampd/internal/elements/ minimal Elements tx codec, taproot, sighash,
+                            swap HTLC, gated order (golden-vectored; see tools/)
 openampd/internal/fastmerkle/  issuance entropy and asset/token id derivation
 openampd/internal/rpc/      minimal JSON-RPC client for sequentiad
 openampd/internal/store/    JSON state store, 0600 key file, transparency log
 openampd/docs/              design notes (blinding-key rotation, the M2
                             snapshot service)
-e2e/supply_cap.py           the supply cap through a real openampd and node
-e2e/verifier_token.py       a network-enforced asset's verifier-asset token
-                            through a real openampd and node
-openampd/testdata/          the opendamp repository's CMR pinning file, pinned
-                            for the tests that check the Go mirrors against it
+openampd/testdata/          pinned copies of opendamp's vectors/addresses.json
+                            (CMR pinning file) and vectors/contracts.json
+                            (contract-list commitment and pi) for Go mirror tests
+e2e/                        end-to-end integration proofs run against a real
+                            openampd and Sequentia regtest node
 spec/                       frozen formats (contract v1) and the venue/wallet
                             integration specification
 deploy/                     systemd units + deploy runbook
-tools/gen_vectors.py        golden-vector generator (runs against the node
-                            repo's functional-test framework)
+tools/gen_vectors.py        golden-vector generator for core Elements primitives
+tools/gen_htlc_vectors.py   golden-vector generator for swap HTLCs, fee pots,
+                            and gated orders
 vendor/                     vendored Go dependencies (offline builds)
 ```
 
@@ -567,8 +568,12 @@ Regenerating the golden vectors (needs a checkout of the node repository):
 ```sh
 PYTHONPATH=$SEQ_REPO/test/functional python3 tools/gen_vectors.py \
   > openampd/internal/elements/testdata/vectors.json
+PYTHONPATH=$SEQ_REPO/test/functional python3 tools/gen_htlc_vectors.py \
+  > openampd/internal/elements/testdata/htlc_vectors.json
 go test ./openampd/internal/elements
 ```
+
+When [`opendamp`](https://github.com/ConcatenaLabs/opendamp)'s covenant programs change, update `openampd/testdata/opendamp-addresses.json` from opendamp's `vectors/addresses.json`. When opendamp's contract template table changes, update `openampd/testdata/opendamp-contracts.json` from opendamp's `vectors/contracts.json` together with `damp.Whitelistable` in `openampd/internal/damp/covenant.go`.
 
 ### Integration proofs
 
@@ -576,7 +581,14 @@ go test ./openampd/internal/elements
 - [`test/functional/feature_openamp_daemon.py`](https://github.com/ConcatenaLabs/Sequentia/blob/master/test/functional/feature_openamp_daemon.py) (node repo): end-to-end integration of a real `openampd` process with a regtest node, covering the hosted-transfer, rules, freeze, and clawback flows.
 - [`e2e/supply_cap.py`](e2e/supply_cap.py): a real `openampd` and a regtest node with Simplicity active from genesis: an asset issued with a supply cap and its token in the covenant from the issuance on, mints through the reissue endpoint up to the cap exactly, a mint one atom over refused in a block forced with `generateblock` beside a control the node accepts, and a mint the server wallet tries alone refused. It needs a node checkout, the `token-covenants` tool, and `seqc` with a sequentia-contracts checkout (its docstring has the command).
 - [`e2e/verifier_token.py`](e2e/verifier_token.py): a real `openampd`, a regtest node with Simplicity active from genesis, and the `opendamp` and `token-covenants` tools: a network-enforced asset issued in its two phases with V's token in its covenant recording `C_V(pi_0)` and the asset's token in its supply cap from the issuance on, the wallet holding neither; a halt that burns V and records the verifier, a resume through the covenant, and a transfer that settles again. It needs a node checkout, both tools and opendamp's CMR pinning file (its docstring has the command).
-- `openampd/internal/elements/testdata/vectors.json`: golden vectors proving the Go Elements primitives byte-exact against the node's test framework.
+- [`e2e/damp_two_phase.py`](e2e/damp_two_phase.py): two-phase issuance and policy update of a network-enforced asset as documented above, passing every document `openampd` returns to `opendamp` unchanged.
+- [`e2e/damp_contracts.py`](e2e/damp_contracts.py): policy contract templates end to end: `openampd` lists SeqDEX's guarded order, `opendamp` derives and builds from the published document, the asset enters an order and a fill carries it to another whitelisted holder, and removing the template stops the next fill.
+- [`e2e/dvp.py`](e2e/dvp.py): asset-for-asset trade in one transaction: `/v1/check` approves and refuses with nothing logged, and `/v1/cosign` with `"broadcast": true` refuses a wrong expiry signer, an expired offer, and a wrong input signature before completing and broadcasting the trade.
+- [`e2e/gated_order.py`](e2e/gated_order.py): gated order end to end: placement co-signed as the maker's own move, a fill co-signed and broadcast in one step, refusals (missing broadcast, disallowed recipient, another coin of the asset, post-expiry, missing or reused policy signature in blocks), keyless refund refusals and collision matrix in blocks, and remainder mined home.
+- [`e2e/swap_htlc.py`](e2e/swap_htlc.py): swap HTLC end to end: lock co-signed as the seller's own move, claim refusals, claim before the cut-off mined and refused after it, keyless refund refusals and collision matrix in blocks, refunds mined home with the policy server stopped, and a withheld claim refused afterwards.
+- [`e2e/eligibility.py`](e2e/eligibility.py): `GET /v1/eligibility` end to end: refusal with its code and issuer onboarding page, matching refusal from a real co-sign, grant allowing the transfer to settle, and holder cap read from the chain.
+- [`e2e/fee_asset.py`](e2e/fee_asset.py): fee-selection rule end to end: without `-feeasset`, each fee is paid in the accepted asset whose largest coin covers the most fees; a node accepting no fee assets is refused; a `-feeasset` the node does not accept is refused at start.
+- `openampd/internal/elements/testdata/vectors.json` and `htlc_vectors.json`: golden vectors proving the Go Elements primitives, swap HTLCs, fee pots, and gated orders byte-exact against the node's test framework.
 
 ## Ecosystem
 
@@ -589,4 +601,24 @@ go test ./openampd/internal/elements
 
 ## Contributing
 
-Pull requests against `main`. Run `go build ./... && go test ./...` before submitting; if you touch `openampd/internal/elements`, regenerate or extend the golden vectors rather than weakening the tests. Secrets (RPC credentials, issuer tokens, keys) never belong in this repository.
+Pull requests target `main`. CI (`.github/workflows/tests.yml`) runs `go build ./... && go test ./...` on every pull request and on `main`. Run that locally before submitting, along with any `e2e/` proof that covers the area you changed (each script's docstring gives the command):
+
+- Issuance, minting, or supply caps: `e2e/supply_cap.py`
+- Network-enforced issuance or verifier-asset tokens: `e2e/verifier_token.py`
+- Snapshots or derive documents: `e2e/damp_two_phase.py`
+- Policy contract templates: `e2e/damp_contracts.py`
+- Fee funding: `e2e/fee_asset.py`
+- Transfer rules or `GET /v1/eligibility`: `e2e/eligibility.py`
+- `/v1/check` or broadcast co-signing: `e2e/dvp.py`
+- Swap HTLCs, fee pots, or claim co-signing: `e2e/swap_htlc.py` and `tools/gen_htlc_vectors.py`
+- Gated orders or fill co-signing: `e2e/gated_order.py` and `tools/gen_htlc_vectors.py`
+
+Key invariants to preserve:
+
+- **Golden vectors:** If a change to `openampd/internal/elements` affects serialized transactions, taproot scripts, sighashes, swap HTLCs, fee pots, or gated orders, regenerate or extend the golden vectors against the node repository's functional-test framework rather than weakening or deleting tests.
+- **Precision `0` is a real value, not unset:** Integer-only restricted assets use `precision: 0`. Code handling `precision` uses a sentinel (`precisionUnset = -1` in `openampd/internal/server/issue.go`) to distinguish an explicit `0` from an omitted field (which defaults to `8`); never treat `0` as unset.
+- **No fallback fee asset:** Server-funded transactions select their fee asset via the wallet rule in `openampd/internal/server/feeasset.go` from what the node accepts, while `-feeasset` pins one asset and is refused unless accepted. Never add a fallback to the policy asset or any other asset.
+- **`PolicySigner` seam:** Keep policy-key signing behind the `PolicySigner` interface in `openampd/internal/server/signer.go` so the `local` and `frost` backends remain interchangeable.
+- **Reissuance tokens stay in covenants:** Every asset's reissuance token goes into its supply cap at issuance (`openampd/internal/server/supplycap.go`) and every network-enforced asset's verifier-asset token goes into its verifier-token covenant (`openampd/internal/server/verifiertoken.go`). Never add a path that pays a token to the server wallet or mints from one.
+- **On-chain only and explicit rejections:** Restricted assets stay on the chain. Keep `-arcaenclave` accepted and ignored with a single log line so existing service units still start, and keep `tree_outputs` explicitly refused by name in co-sign and check requests (`decodeBody` rejects unknown fields, and a co-sign never ignores part of its request).
+- **Deployment and secrets:** Deployment hosts pull this repository from GitHub and build on the server (see [`deploy/DEPLOY.md`](deploy/DEPLOY.md)) rather than editing source on the server or copying binaries onto it. Secrets (RPC credentials, issuer tokens, private keys) never belong in this repository.
