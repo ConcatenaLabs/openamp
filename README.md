@@ -38,7 +38,7 @@ Base URL of the public testnet instance: `https://sequentiatestnet.com/openamp` 
 
 | Method and path | Purpose |
 |---|---|
-| `POST /v1/users` | Register a pubkey set, returns the account ID (AID) |
+| `POST /v1/users` | Register a pubkey, or a signed set of them; returns the account ID (AID) |
 | `GET /v1/users/{aid}` | Registration status |
 | `GET /v1/users/{aid}/address?asset=<id>` | Enclave address and spend data for an asset (`&confidential=1` for the blinded form) |
 | `GET /v1/users/{aid}/balance?asset=<id>` | Confirmed enclave balance |
@@ -53,7 +53,11 @@ Base URL of the public testnet instance: `https://sequentiatestnet.com/openamp` 
 | `GET /v1/log` | The transparency log (JSON lines) |
 | `GET /v1/eligibility?asset=<id>&aid=<aid>` | May this party receive the asset now, and if not, why and where to ask the issuer (also `key=`, `atoms=`, `from=`) |
 
-**`POST /v1/users`**, body `{"pubkeys": ["<x-only hex>", ...]}`, response `{"aid": "<40-char hex>"}`. The AID is `sha256("openamp-aid-v1" || sorted pubkey hex)` truncated to 20 bytes. Registering the same key set twice returns the same AID. `pubkeys[0]` is the active enclave key.
+**`POST /v1/users`**, body `{"pubkeys": ["<x-only hex>"]}`, response `{"aid": "<40-char hex>"}`. The AID is `sha256("openamp-aid-v1" || sorted pubkey hex)` truncated to 20 bytes. Registering the same key set twice returns the same AID and leaves the stored record untouched. `pubkeys[0]` is the active enclave key. A pubkey that already belongs to another account is refused (409).
+
+An account of one key needs no signature. A new account of several (at most 16) also carries `"sigs": ["<sig hex>", ...]`, one BIP340 signature per key in the order of `pubkeys`, over `tagged_hash("openamp-register-v1", aid)` with the AID as its 20 bytes: a key joins an account only with its holder's agreement. The keys of a new account are lowercase hex and distinct, and the body is at most 64 KiB (413 past that). Anything else is refused with 400.
+
+Accounts that spend from the same active key are one holder. A freeze, a velocity limit, a vest and a pledge on any of them bind them all; a recipient is judged on the categories of all of them; and balances, holder caps and the ownership report count them once, under the account registered with that key alone, or the smallest AID when there is none.
 
 **`GET /v1/users/{aid}/address?asset=<id>`** returns everything a wallet needs to receive and later spend from its enclave. With `&confidential=1` the primary `address` is the blinded (blech32) form instead; either way both forms are returned, and either way the server imports the enclave script and its blinding key into the watch wallet so later blinded receipts to this enclave stay readable:
 

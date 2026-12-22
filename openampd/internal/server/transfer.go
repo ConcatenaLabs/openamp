@@ -1,11 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +20,192 @@ import (
 )
 
 // --- policy engine -----------------------------------------------------------
+
+// enclavePeers lists every account that spends through the same active key as
+// user (Pubkeys[0], compared case-insensitively), including user. The enclave
+// script is derived from that key alone, so those accounts control the same
+// coins and a freeze, a velocity limit, a vest or a pledge on any of them
+// binds the rest. A user with no key contributes only its own account id. An
+// empty account matches nobody, so a check with no sender does not pick up a
+// real account.
+func enclavePeers(st *store.State, user *store.User) map[string]bool {
+	peers := map[string]bool{}
+	if user == nil {
+		return peers
+	}
+	if user.AID != "" {
+		peers[user.AID] = true
+	}
+	if st == nil {
+		return peers
+	}
+	key := ""
+	if len(user.Pubkeys) > 0 {
+		key = user.Pubkeys[0]
+	} else if user.AID != "" {
+		if u := st.Users[user.AID]; u != nil && len(u.Pubkeys) > 0 {
+			key = u.Pubkeys[0]
+		}
+	}
+	if key == "" {
+		return peers
+	}
+	for _, u := range st.Users {
+		if u == nil || u.AID == "" || len(u.Pubkeys) == 0 {
+			continue
+		}
+		if strings.EqualFold(u.Pubkeys[0], key) {
+			peers[u.AID] = true
+		}
+	}
+	return peers
+}
+
+// enclaveGroups sorts the registered accounts by the active key they spend
+// through (see enclavePeers) and names one account per key, so that whatever is
+// attributed to an enclave goes to the same account every time.
+type enclaveGroups struct {
+	canonical map[string]string   // account id -> the canonical account of its key
+	members   map[string][]string // canonical account id -> every account on its key, sorted
+}
+
+// groupEnclaves groups every account in st. The canonical account of a key is
+// the one registered with that key alone, in lowercase; without it, the
+// smallest account id.
+func groupEnclaves(st *store.State) enclaveGroups {
+	byKey := map[string][]string{}
+	for aid, u := range st.Users {
+		if u != nil && len(u.Pubkeys) > 0 {
+			key := strings.ToLower(u.Pubkeys[0])
+			byKey[key] = append(byKey[key], aid)
+		}
+	}
+	g := enclaveGroups{canonical: map[string]string{}, members: map[string][]string{}}
+	for key, aids := range byKey {
+		slices.Sort(aids)
+		canon := aids[0]
+		if single := store.AID([]string{key}); slices.Contains(aids, single) {
+			canon = single
+		}
+		g.members[canon] = aids
+		for _, aid := range aids {
+			g.canonical[aid] = canon
+		}
+	}
+	return g
+}
+
+// accounts is every canonical account id, sorted.
+func (g enclaveGroups) accounts() []string { return slices.Sorted(maps.Keys(g.members)) }
+
+// of is the canonical account for aid, or aid itself when it is not registered
+// (an unregistered whitelist key has an account id all the same).
+func (g enclaveGroups) of(aid string) string {
+	if canon, ok := g.canonical[aid]; ok {
+		return canon
+	}
+	return aid
+}
+
+// categories is the union of the categories of every account on canon's key.
+func (g enclaveGroups) categories(st *store.State, canon string) []string {
+	var cats []string
+	for _, aid := range g.members[canon] {
+		if u := st.Users[aid]; u != nil {
+			cats = append(cats, u.Categories...)
+		}
+	}
+	slices.Sort(cats)
+	return slices.Compact(cats)
+}
+
+func (s *Server) peersOf(user *store.User) map[string]bool {
+	if user == nil {
+		return map[string]bool{}
+	}
+	var peers map[string]bool
+	s.st.View(func(st *store.State) {
+		peers = enclavePeers(st, user)
+	})
+	if user.AID != "" {
+		peers[user.AID] = true
+	}
+	return peers
+}
+
+// senderFrozen reports whether sender, or any account that spends from the
+// same active key, is frozen. The issuer exemption does not apply to a sender.
+func (s *Server) senderFrozen(sender *store.User) bool {
+	if sender == nil {
+		return false
+	}
+	if sender.Frozen {
+		return true
+	}
+	var frozen bool
+	s.st.View(func(st *store.State) {
+		for aid := range enclavePeers(st, sender) {
+			if u := st.Users[aid]; u != nil && u.Frozen {
+				frozen = true
+			}
+		}
+	})
+	return frozen
+}
+
+// peerFrozen reports whether an account other than skipAID that spends from
+// the same active key as user is frozen. skipAID is the issuer when the
+// caller is judging a recipient, so the issuer's own freeze still does not
+// block a receipt at the issuer enclave.
+func (s *Server) peerFrozen(user *store.User, skipAID string) bool {
+	if user == nil {
+		return false
+	}
+	var frozen bool
+	s.st.View(func(st *store.State) {
+		for aid := range enclavePeers(st, user) {
+			if aid == skipAID {
+				continue
+			}
+			if u := st.Users[aid]; u != nil && u.Frozen {
+				frozen = true
+			}
+		}
+	})
+	return frozen
+}
+
+// recipientFrozen reports whether user may not receive asset because it, or
+// another account on its key, is frozen. The issuer's own freeze does not count.
+func (s *Server) recipientFrozen(user *store.User, asset *store.Asset) bool {
+	return (user.Frozen && user.AID != asset.IssuerAID) || s.peerFrozen(user, asset.IssuerAID)
+}
+
+// pledgedAcross totals the open pledges of every account in peers.
+func pledgedAcross(st *store.State, assetID string, peers map[string]bool) uint64 {
+	var pledged uint64
+	for aid := range peers {
+		pledged += store.PledgedAtoms(st, assetID, aid)
+	}
+	return pledged
+}
+
+// peerBalance sums the holdings of every account in peers. senderAID is added
+// once when it is outside the set, and is never added twice.
+func peerBalance(balances map[string]uint64, peers map[string]bool, senderAID string) uint64 {
+	var have uint64
+	seen := false
+	for aid := range peers {
+		have += balances[aid]
+		if aid == senderAID {
+			seen = true
+		}
+	}
+	if senderAID != "" && !seen {
+		have += balances[senderAID]
+	}
+	return have
+}
 
 // checkTransfer re-derives every claim from the transaction itself and the
 // chain; it never trusts request metadata. It enforces containment (Rule 1
@@ -40,18 +229,19 @@ func (s *Server) checkTransferAdmitting(tx *elements.Tx, asset *store.Asset, sen
 // movement, so it is not counted again (see checkRulesExcept).
 func (s *Server) checkTransferExcept(tx *elements.Tx, asset *store.Asset, sender *store.User, atomsOut map[string]uint64,
 	admitted map[string]*store.User, reclaim string) error {
-	if sender.Frozen {
+	if s.senderFrozen(sender) {
 		return refuseCode("sender_frozen", "sender frozen")
 	}
 	assetCommit := hex.EncodeToString(explicitAssetCommit(asset.ID))
 
-	// Snapshot registry data.
+	// Snapshot registry data. An enclave shared by several accounts resolves to
+	// the canonical one.
 	spkToUser := map[string]*store.User{}
 	var height int64
 	s.st.View(func(st *store.State) {
 		height = st.Height
-		for _, u := range st.Users {
-			cp := *u
+		for _, aid := range groupEnclaves(st).accounts() {
+			cp := *st.Users[aid]
 			tree, err := s.treeFor(&cp, asset)
 			if err == nil {
 				spkToUser[hex.EncodeToString(tree.ScriptPubKey())] = &cp
@@ -62,6 +252,7 @@ func (s *Server) checkTransferExcept(tx *elements.Tx, asset *store.Asset, sender
 		spkToUser[spk] = u
 	}
 
+	senderPeers := s.peersOf(sender)
 	recipients := map[string]uint64{} // aid -> atoms received
 	var burned uint64                 // atoms destroyed, which also leave the sender
 	for i, out := range tx.Out {
@@ -90,11 +281,11 @@ func (s *Server) checkTransferExcept(tx *elements.Tx, asset *store.Asset, sender
 			return refuse("restricted asset to an out-of-enclave destination")
 		}
 		amt, _ := elements.ExplicitValueAmount(out.Value)
-		if u.AID != sender.AID {
+		if !senderPeers[u.AID] {
 			recipients[u.AID] += amt
 			atomsOut[u.AID] += amt
 		}
-		if u.Frozen && u.AID != asset.IssuerAID {
+		if s.recipientFrozen(u, asset) {
 			return refuseCode("frozen", "recipient %s frozen", u.AID)
 		}
 	}
@@ -104,7 +295,9 @@ func (s *Server) checkTransferExcept(tx *elements.Tx, asset *store.Asset, sender
 // checkRules is the asset's policy over one movement (checkTransferAdmitting).
 // recipients is what each other holder receives, burned what is destroyed,
 // height the chain's height the rules are judged at. Everything a holder holds
-// counts (holderBalances).
+// counts (holderBalances). Accounts on one key are one holder: a recipient is
+// judged as its enclave's canonical account, with the categories of every
+// account on that key, and an account on the sender's key receives nothing.
 func (s *Server) checkRules(asset *store.Asset, sender *store.User, recipients map[string]uint64, burned uint64, height int64) error {
 	return s.checkRulesExcept(asset, sender, recipients, burned, height, "")
 }
@@ -113,29 +306,53 @@ func (s *Server) checkRules(asset *store.Asset, sender *store.User, recipients m
 // reclaim (hex, or "" for none). A re-claim replaces that HTLC's earlier
 // claim record, which may never be mined, so velocity does not count it.
 func (s *Server) checkRulesExcept(asset *store.Asset, sender *store.User, recipients map[string]uint64, burned uint64, height int64, reclaim string) error {
+	// Accounts that spend from the sender's active key share one enclave, so
+	// the pledge, the velocity window and the vest are judged across all of
+	// them. With a single account the set is that account alone.
+	peers := s.peersOf(sender)
+	senderAID := ""
+	if sender != nil {
+		senderAID = sender.AID
+	}
+	var groups enclaveGroups
+	categories := map[string][]string{} // recipient -> its enclave's categories
+	received := map[string]uint64{}
+	s.st.View(func(st *store.State) {
+		groups = groupEnclaves(st)
+		for aid, amt := range recipients {
+			if !peers[aid] {
+				received[groups.of(aid)] += amt
+			}
+		}
+		for aid := range received {
+			categories[aid] = groups.categories(st, aid)
+		}
+	})
+	recipients = received
+	recipientAIDs := slices.Sorted(maps.Keys(recipients))
+	issuerAID := groups.of(asset.IssuerAID)
 	// Pledged collateral (Pignus Tier C). A restricted asset cannot be locked
 	// in a lending covenant -- it may only sit at an enclave output this server
 	// co-signs for -- so the collateral does not move at all and this check is
 	// what holds it: a holder may spend anything ABOVE their open pledges and
 	// nothing below. See internal/store/pledge.go for why that is the honest
-	// construction and what it costs the lender.
+	// construction and what it costs the lender. Pledges on every account that
+	// spends from this key add.
 	var pledged uint64
 	s.st.View(func(st *store.State) {
-		pledged = store.PledgedAtoms(st, asset.ID, sender.AID)
+		pledged = pledgedAcross(st, asset.ID, peers)
 	})
 	if pledged > 0 {
 		var leaving uint64 = burned
-		for aid, amt := range recipients {
-			if aid != sender.AID {
-				leaving += amt
-			}
+		for _, amt := range recipients {
+			leaving += amt
 		}
 		if leaving > 0 {
 			balances, err := s.holderBalances(asset)
 			if err != nil {
 				return fmt.Errorf("pledge check needs a holder scan: %w", err)
 			}
-			have := balances[sender.AID]
+			have := peerBalance(balances, peers, senderAID)
 			if have < leaving || have-leaving < pledged {
 				return refuseCode("pledged",
 					"%d atoms are pledged as loan collateral; this transfer "+
@@ -161,23 +378,13 @@ func (s *Server) checkRulesExcept(asset *store.Asset, sender *store.User, recipi
 
 	// Category gating (issuer exempt as conversion/redemption counterparty).
 	if len(rules.AllowedCategories) > 0 {
-		for aid := range recipients {
-			if aid == asset.IssuerAID {
+		for _, aid := range recipientAIDs {
+			if aid == issuerAID {
 				continue
 			}
-			var ok bool
-			s.st.View(func(st *store.State) {
-				if u, has := st.Users[aid]; has {
-					for _, c := range u.Categories {
-						for _, want := range rules.AllowedCategories {
-							if c == want {
-								ok = true
-							}
-						}
-					}
-				}
-			})
-			if !ok {
+			if !slices.ContainsFunc(categories[aid], func(c string) bool {
+				return slices.Contains(rules.AllowedCategories, c)
+			}) {
 				return refuseCode("category", "recipient %s lacks a permitted category", aid)
 			}
 		}
@@ -185,23 +392,15 @@ func (s *Server) checkRulesExcept(asset *store.Asset, sender *store.User, recipi
 
 	// Reg S category-deny windows (OA-3): only bind non-primary senders.
 	if !senderIsPrimary && len(rules.CategoryDenies) > 0 {
-		recipCats := map[string][]string{}
-		s.st.View(func(st *store.State) {
-			for aid := range recipients {
-				if aid == asset.IssuerAID {
-					continue
-				}
-				if u, has := st.Users[aid]; has {
-					recipCats[aid] = append([]string(nil), u.Categories...)
-				}
+		for _, aid := range recipientAIDs {
+			if aid == issuerAID {
+				continue
 			}
-		})
-		for aid, cats := range recipCats {
 			for _, d := range rules.CategoryDenies {
 				if height >= d.UntilHeight {
 					continue
 				}
-				for _, c := range cats {
+				for _, c := range categories[aid] {
 					if strings.HasPrefix(c, d.Prefix) {
 						return refuseCode("category_denied", "recipient %s holds category %s denied until height %d (current %d)",
 							aid, c, d.UntilHeight, height)
@@ -215,7 +414,7 @@ func (s *Server) checkRulesExcept(asset *store.Asset, sender *store.User, recipi
 	if !senderIsPrimary && rules.LockinUntilHeight > 0 && height < rules.LockinUntilHeight {
 		onlyIssuer := true
 		for aid := range recipients {
-			if aid != asset.IssuerAID {
+			if aid != issuerAID {
 				onlyIssuer = false
 			}
 		}
@@ -235,7 +434,7 @@ func (s *Server) checkRulesExcept(asset *store.Asset, sender *store.User, recipi
 		now := s.now().Unix()
 		s.st.View(func(st *store.State) {
 			for _, rec := range st.Transfers {
-				if rec.Asset != asset.ID || rec.SenderAID != sender.AID {
+				if rec.Asset != asset.ID || !peers[rec.SenderAID] {
 					continue
 				}
 				// A re-claim replaces the same HTLC's unmined claim; a mined
@@ -282,31 +481,24 @@ func (s *Server) checkRulesExcept(asset *store.Asset, sender *store.User, recipi
 		// registry; a distinct nonzero holder (existing or incoming) carrying the
 		// exact category token counts once against that category's cap.
 		if len(rules.HolderCapsByCategory) > 0 {
-			aidCats := map[string][]string{}
 			s.st.View(func(st *store.State) {
 				for aid := range balances {
-					if u, has := st.Users[aid]; has {
-						aidCats[aid] = append([]string(nil), u.Categories...)
-					}
-				}
-				for aid := range recipients {
-					if u, has := st.Users[aid]; has {
-						aidCats[aid] = append([]string(nil), u.Categories...)
-					}
+					categories[aid] = groups.categories(st, aid)
 				}
 			})
-			for cat, limit := range rules.HolderCapsByCategory {
+			for _, cat := range slices.Sorted(maps.Keys(rules.HolderCapsByCategory)) {
+				limit := rules.HolderCapsByCategory[cat]
 				if limit <= 0 {
 					continue
 				}
 				holders := map[string]bool{}
 				for aid, atoms := range balances {
-					if atoms > 0 && hasCategory(aidCats[aid], cat) {
+					if atoms > 0 && slices.Contains(categories[aid], cat) {
 						holders[aid] = true
 					}
 				}
 				for aid, got := range recipients {
-					if got > 0 && hasCategory(aidCats[aid], cat) {
+					if got > 0 && slices.Contains(categories[aid], cat) {
 						holders[aid] = true
 					}
 				}
@@ -315,26 +507,20 @@ func (s *Server) checkRulesExcept(asset *store.Asset, sender *store.User, recipi
 				}
 			}
 		}
+		// Each vest that names any account on this key is checked against the
+		// shared balance, so the strictest lock binds and two records of one
+		// lock do not add.
+		shared := peerBalance(balances, peers, senderAID)
 		for _, v := range rules.Vesting {
-			if v.AID != sender.AID || v.UntilHeight <= height {
+			if !peers[v.AID] || v.UntilHeight <= height {
 				continue
 			}
-			if balances[sender.AID] < sent+v.Atoms {
+			if shared < sent+v.Atoms {
 				return refuseCode("vesting", "vesting: %d atoms locked until height %d", v.Atoms, v.UntilHeight)
 			}
 		}
 	}
 	return nil
-}
-
-// hasCategory reports whether cats contains the exact category token want.
-func hasCategory(cats []string, want string) bool {
-	for _, c := range cats {
-		if c == want {
-			return true
-		}
-	}
-	return false
 }
 
 func explicitAssetCommit(displayID string) []byte {
@@ -363,7 +549,9 @@ func explicitAssetCommit(displayID string) []byte {
 //
 // An unregistered whitelist key is reported under the AID it WOULD have on
 // registering (store.AID of that one key), so the identifier is stable and a
-// later registration does not renumber the holder.
+// later registration does not renumber the holder. An enclave that several
+// registered accounts spend from is one holder, reported under its canonical
+// account (groupEnclaves).
 func (s *Server) holderBalances(asset *store.Asset) (map[string]uint64, error) {
 	spkToAID := map[string]string{}
 	var spks []string
@@ -392,7 +580,9 @@ func (s *Server) holderBalances(asset *store.Asset) (map[string]uint64, error) {
 				add(hex.EncodeToString(raw), store.AID([]string{e.Key}))
 			}
 		}
-		for _, u := range st.Users {
+		groups := groupEnclaves(st)
+		for _, aid := range groups.accounts() {
+			u := st.Users[aid]
 			// A damp asset lives in covenants, so the script to scan is C_U(X), not
 			// an enclave tree. Ownership reporting and supply therefore keep working
 			// for a network-enforced asset, even though nothing about it is co-signed.
@@ -424,13 +614,13 @@ func (s *Server) holderBalances(asset *store.Asset) (map[string]uint64, error) {
 		// reading a balance must see it there.
 		for spk, e := range st.HTLCs {
 			if e.Asset == asset.ID {
-				add(spk, e.SellerAID)
+				add(spk, groups.of(e.SellerAID))
 			}
 		}
 		// So is a coin in a gated order its maker's, until filled.
 		for spk, o := range st.GatedOrders {
 			if o.Asset == asset.ID {
-				add(spk, o.MakerAID)
+				add(spk, groups.of(o.MakerAID))
 			}
 		}
 	})
@@ -557,6 +747,48 @@ func (s *Server) addressScriptPubKey(addr string) (string, error) {
 		return "", fmt.Errorf("no scriptPubKey for %s", addr)
 	}
 	return spk, nil
+}
+
+// walletControlsAddress reports whether the signing wallet owns or watches
+// addr, or the unconfidential address it reduces to. An RPC error fails closed.
+func (s *Server) walletControlsAddress(addr string) (bool, error) {
+	info, err := s.wallet.GetAddressInfo(addr)
+	if err != nil {
+		return false, err
+	}
+	if info.IsMine || info.IsWatchOnly {
+		return true, nil
+	}
+	if info.Unconfidential != "" && info.Unconfidential != addr {
+		info2, err := s.wallet.GetAddressInfo(info.Unconfidential)
+		if err != nil {
+			return false, err
+		}
+		if info2.IsMine || info2.IsWatchOnly {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// walletControlsScript reports whether the signing wallet can spend spkHex:
+// a coin it lists pays that script, or the address the script decodes to is
+// one the wallet owns or watches. An RPC error fails closed.
+func (s *Server) walletControlsScript(spkHex string) (bool, error) {
+	coins, err := s.wallet.ListUnspent(0, "")
+	if err != nil {
+		return false, err
+	}
+	for _, c := range coins {
+		if c.ScriptPubKey != "" && strings.EqualFold(c.ScriptPubKey, spkHex) {
+			return true, nil
+		}
+	}
+	addr, err := s.wallet.AddressForScript(spkHex)
+	if err != nil {
+		return false, err
+	}
+	return s.walletControlsAddress(addr)
 }
 
 // --- hosted transfer build -----------------------------------------------------
@@ -742,9 +974,27 @@ func (s *Server) handleTransferBuild(w http.ResponseWriter, r *http.Request) {
 	var paymentIdx []int
 	if req.Payment != nil {
 		p := req.Payment
+		// The signing wallet must not fund the payment leg. from_address is the
+		// caller's coin; a wallet-owned or watch-only address would add the
+		// server's own coins as inputs that pay to_address.
+		// The address is resolved first, so a malformed one is the caller's 400.
 		fromSpk, err := s.addressScriptPubKey(p.FromAddress)
 		if err != nil {
 			httpErr(w, 400, "payment from_address: %v", err)
+			return
+		}
+		if owned, err := s.walletControlsAddress(p.FromAddress); err != nil {
+			httpErr(w, 502, "payment from_address: %v", err)
+			return
+		} else if owned {
+			httpErr(w, 400, "payment from_address is controlled by the server wallet")
+			return
+		}
+		if owned, err := s.walletControlsScript(fromSpk); err != nil {
+			httpErr(w, 502, "payment from_address: %v", err)
+			return
+		} else if owned {
+			httpErr(w, 400, "payment from_address is controlled by the server wallet")
 			return
 		}
 		toSpk, err := s.addressScriptPubKey(p.ToAddress)
@@ -761,6 +1011,21 @@ func (s *Server) handleTransferBuild(w http.ResponseWriter, r *http.Request) {
 		for _, u := range unspents {
 			if u.Asset != p.Asset {
 				continue
+			}
+			spk := u.ScriptPubKey
+			if spk == "" {
+				spk = fromSpk
+			}
+			if !strings.EqualFold(spk, fromSpk) {
+				owned, err := s.walletControlsScript(spk)
+				if err != nil {
+					httpErr(w, 502, "payment input: %v", err)
+					return
+				}
+				if owned {
+					httpErr(w, 400, "payment input is controlled by the server wallet")
+					return
+				}
 			}
 			idx := len(tx.In)
 			tx.In = append(tx.In, &elements.TxIn{Prevout: elements.OutPoint{Hash: internalHash(u.TxID), N: u.Vout}})
@@ -1107,19 +1372,29 @@ func (s *Server) cosignAndBroadcast(p *pendingTransfer, sender *store.User, user
 		}
 		p.tx.InWit[idx].ScriptWitness = [][]byte{policySig, userSigs[idx], leaf, control}
 	}
-	// Wallet signs its own fee input.
-	signed, err := s.wallet.SignRawTransactionWithWallet(hex.EncodeToString(p.tx.Serialize()))
+	// The wallet signs the sponsored fee input. signrawtransactionwithwallet
+	// signs every input it can spend. Its prevtxs argument describes previous
+	// outputs; it is not a list of inputs the wallet may sign. A coin the node
+	// already knows is rejected when the supplied script differs, and a
+	// replacement coin drops the asset the fee sighash commits to, so prevtxs
+	// cannot confine the signature to the fee input. The signature is taken
+	// as the wallet returns it. Every input that is not the fee must still
+	// carry the scriptSig and witness it had before the call, and the
+	// prevouts, sequences and outputs must be unchanged. A fee input may gain
+	// a scriptSig or a witness; that is its signature. Anything else is
+	// refused here and is not broadcast.
+	signedHex, err := s.signSponsoredFee(p.tx, feeInputSet(p))
 	if err != nil {
 		return "", err
 	}
 	// Safety gate (W-1): a hosted transfer or burn the node would reject is
 	// refused before broadcast (the caller surfaces this as 502).
-	if err := s.mempoolGate(action, signed.Hex, map[string]any{
+	if err := s.mempoolGate(action, signedHex, map[string]any{
 		"sender": sender.AID, "asset": p.asset.ID,
 	}); err != nil {
 		return "", err
 	}
-	txid, err := s.wallet.SendRawTransaction(signed.Hex)
+	txid, err := s.wallet.SendRawTransaction(signedHex)
 	if err != nil {
 		return "", err
 	}
@@ -1142,6 +1417,152 @@ func (s *Server) cosignAndBroadcast(p *pendingTransfer, sender *store.User, user
 		"txid": txid, "asset": p.asset.ID, "sender": sender.AID, "atoms": moved, "fee_mode": p.feeMode,
 	})
 	return txid, nil
+}
+
+// feeInputSet is every input that is not an enclave input and not a payment
+// input: the server's sponsored fee coin. An index named as both is treated
+// as not a fee input.
+func feeInputSet(p *pendingTransfer) map[int]bool {
+	nonFee := map[int]bool{}
+	for _, i := range p.enclave {
+		nonFee[i] = true
+	}
+	for _, i := range p.paymentInputs {
+		nonFee[i] = true
+	}
+	fee := map[int]bool{}
+	if p.tx != nil {
+		for i := range p.tx.In {
+			if !nonFee[i] {
+				fee[i] = true
+			}
+		}
+	}
+	return fee
+}
+
+// signSponsoredFee asks the wallet to sign tx, then returns the signed hex
+// only when that signature is confined to feeInputs. The witnesses of every
+// other input are compared before and after the call. On any other change the
+// error is returned and the caller does not broadcast.
+func (s *Server) signSponsoredFee(tx *elements.Tx, feeInputs map[int]bool) (string, error) {
+	tx.NormalizeWitness()
+	before := snapshotSignedTx(tx)
+	signed, err := s.wallet.SignRawTransactionWithWallet(hex.EncodeToString(tx.Serialize()))
+	if err != nil {
+		return "", err
+	}
+	if signed == nil || signed.Hex == "" {
+		return "", fmt.Errorf("refusing to broadcast: wallet returned no signed transaction")
+	}
+	after, err := elements.DeserializeTx(mustHexBytes(signed.Hex))
+	if err != nil {
+		return "", fmt.Errorf("refusing to broadcast: wallet signature did not decode: %w", err)
+	}
+	after.NormalizeWitness()
+	if err := sameFeeSignScope(before, after, feeInputs); err != nil {
+		return "", err
+	}
+	return signed.Hex, nil
+}
+
+type signedInputSnap struct {
+	prevout   elements.OutPoint
+	sequence  uint32
+	isPegin   bool
+	issuance  []byte
+	scriptSig []byte
+	witness   []byte
+}
+
+type signedOutSnap struct {
+	asset   []byte
+	value   []byte
+	nonce   []byte
+	spk     []byte
+	witness []byte
+}
+
+type signedTxSnap struct {
+	version  int32
+	lockTime uint32
+	ins      []signedInputSnap
+	outs     []signedOutSnap
+}
+
+func snapshotSignedTx(tx *elements.Tx) signedTxSnap {
+	snap := signedTxSnap{version: tx.Version, lockTime: tx.LockTime}
+	for i, in := range tx.In {
+		var wit *elements.TxInWitness
+		if i < len(tx.InWit) {
+			wit = tx.InWit[i]
+		}
+		snap.ins = append(snap.ins, snapInput(in, wit))
+	}
+	for i, out := range tx.Out {
+		var wb bytes.Buffer
+		if i < len(tx.OutWit) && tx.OutWit[i] != nil {
+			tx.OutWit[i].Serialize(&wb)
+		}
+		snap.outs = append(snap.outs, signedOutSnap{
+			asset: bytes.Clone(out.Asset), value: bytes.Clone(out.Value),
+			nonce: bytes.Clone(out.Nonce), spk: bytes.Clone(out.ScriptPubKey),
+			witness: wb.Bytes(),
+		})
+	}
+	return snap
+}
+
+func snapInput(in *elements.TxIn, wit *elements.TxInWitness) signedInputSnap {
+	var ib []byte
+	if in.Issuance != nil {
+		var b bytes.Buffer
+		in.Issuance.Serialize(&b)
+		ib = b.Bytes()
+	}
+	var wb bytes.Buffer
+	if wit != nil {
+		wit.Serialize(&wb)
+	}
+	return signedInputSnap{
+		prevout: in.Prevout, sequence: in.Sequence, isPegin: in.IsPegin,
+		issuance: ib, scriptSig: bytes.Clone(in.ScriptSig), witness: wb.Bytes(),
+	}
+}
+
+func sameFeeSignScope(before signedTxSnap, after *elements.Tx, feeInputs map[int]bool) error {
+	if before.version != after.Version || before.lockTime != after.LockTime ||
+		len(before.ins) != len(after.In) || len(before.outs) != len(after.Out) {
+		return fmt.Errorf("refusing to broadcast: wallet signing changed the transaction body")
+	}
+	for i := range before.ins {
+		got := snapInput(after.In[i], after.InWit[i])
+		b := before.ins[i]
+		if b.prevout != got.prevout || b.sequence != got.sequence || b.isPegin != got.isPegin ||
+			!bytes.Equal(b.issuance, got.issuance) {
+			return fmt.Errorf("refusing to broadcast: wallet signing changed the transaction body")
+		}
+		if feeInputs[i] {
+			continue
+		}
+		if !bytes.Equal(b.scriptSig, got.scriptSig) || !bytes.Equal(b.witness, got.witness) {
+			return fmt.Errorf("refusing to broadcast: wallet signing modified a non-fee input")
+		}
+	}
+	for i := range before.outs {
+		b := before.outs[i]
+		out := after.Out[i]
+		var wb bytes.Buffer
+		if i < len(after.OutWit) && after.OutWit[i] != nil {
+			after.OutWit[i].Serialize(&wb)
+		}
+		if !bytes.Equal(b.asset, out.Asset) || !bytes.Equal(b.value, out.Value) ||
+			!bytes.Equal(b.nonce, out.Nonce) || !bytes.Equal(b.spk, out.ScriptPubKey) ||
+			!bytes.Equal(b.witness, wb.Bytes()) {
+			return fmt.Errorf("refusing to broadcast: wallet signing changed the transaction body")
+		}
+	}
+	return nil
 }
 
 // --- raw co-sign (self-built transactions, fee self-paid) ---------------------

@@ -53,6 +53,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -60,6 +61,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 
 	"github.com/ConcatenaLabs/openamp/openampd/internal/damp"
 	"github.com/ConcatenaLabs/openamp/openampd/internal/elements"
@@ -327,11 +330,93 @@ func refuseCode(code, format string, args ...any) error {
 
 // --- simple handlers ---------------------------------------------------------
 
+const (
+	// maxRegisterBody bounds a registration request, far above the largest
+	// valid one.
+	maxRegisterBody = 64 << 10
+	// maxRegisterKeys bounds a multi-key registration.
+	maxRegisterKeys = 16
+	// tagRegister domain-separates a registration signature from every other
+	// signature an enclave key makes.
+	tagRegister = "openamp-register-v1"
+)
+
+// RegisterDigest is what each key of a multi-key registration signs to prove
+// its holder agrees to the account: tagged_hash("openamp-register-v1", aid (20
+// bytes)). The aid commits to the whole key set, so a signature is good for no
+// other set.
+func RegisterDigest(aid string) ([32]byte, error) {
+	id, err := hex.DecodeString(aid)
+	if err != nil || len(id) != 20 {
+		return [32]byte{}, fmt.Errorf("aid must be 40 hex characters")
+	}
+	return taggedHash(tagRegister, id), nil
+}
+
+// checkNewRegistration judges the key list of an account that does not exist
+// yet. Every key is lowercase hex and named once. One key needs no signature.
+// More than one needs a signature by each, in the order of pubkeys, or anyone
+// could register somebody else's key inside a list of their own and lock its
+// owner out. Signatures that are sent are always checked.
+func checkNewRegistration(aid string, pubkeys, sigs []string) error {
+	if len(pubkeys) > maxRegisterKeys {
+		return fmt.Errorf("at most %d pubkeys per account", maxRegisterKeys)
+	}
+	seen := map[string]bool{}
+	for _, pk := range pubkeys {
+		if pk != strings.ToLower(pk) {
+			return fmt.Errorf("pubkey %s must be lowercase hex", pk)
+		}
+		if seen[pk] {
+			return fmt.Errorf("pubkey %s is repeated", pk)
+		}
+		seen[pk] = true
+	}
+	if len(pubkeys) == 1 && len(sigs) == 0 {
+		return nil
+	}
+	if len(sigs) != len(pubkeys) {
+		return fmt.Errorf("an account of several pubkeys needs sigs: one signature per pubkey, in the same order, over tagged_hash(\"%s\", aid)", tagRegister)
+	}
+	digest, err := RegisterDigest(aid)
+	if err != nil {
+		return err
+	}
+	for i, pk := range pubkeys {
+		pub, err := schnorr.ParsePubKey(mustHexBytes(pk))
+		if err != nil {
+			return fmt.Errorf("pubkey %s: %v", pk, err)
+		}
+		sig, err := schnorr.ParseSignature(mustHexBytes(sigs[i]))
+		if err != nil || !sig.Verify(digest[:], pub) {
+			return fmt.Errorf("sigs[%d] is not a signature by pubkey %s over this account", i, pk)
+		}
+	}
+	return nil
+}
+
+// handleRegister accepts {"pubkeys": ["<x-only hex>"]}, the body
+// sequentia-web-wallet, sequentia-extension and ambra post, and answers with
+// the account id. An account of several keys also carries "sigs"
+// (checkNewRegistration). Repeating the key set of an existing account (any
+// order) returns the same account id and leaves the stored record, including
+// categories and freeze, untouched. A pubkey that already belongs to a
+// different account is refused: the enclave script is derived from pubkeys[0]
+// alone, and a second account reusing that key would spend the same coins under
+// a new account id.
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Pubkeys []string `json:"pubkeys"`
+		Sigs    []string `json:"sigs,omitempty"`
 	}
-	if err := decodeBody(r, &req); err != nil || len(req.Pubkeys) == 0 {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRegisterBody)
+	err := decodeBody(r, &req)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		httpErr(w, http.StatusRequestEntityTooLarge, "the request body exceeds %d bytes", tooLarge.Limit)
+		return
+	}
+	if err != nil || len(req.Pubkeys) == 0 {
 		httpErr(w, 400, "pubkeys (x-only hex) required")
 		return
 	}
@@ -342,12 +427,24 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	aid := store.AID(req.Pubkeys)
-	err := s.st.Update(func(st *store.State) error {
-		if _, exists := st.Users[aid]; !exists {
-			st.Users[aid] = &store.User{AID: aid, Pubkeys: req.Pubkeys}
+	var exists bool
+	s.st.View(func(st *store.State) { _, exists = st.Users[aid] })
+	if !exists {
+		if err := checkNewRegistration(aid, req.Pubkeys, req.Sigs); err != nil {
+			httpErr(w, 400, "%v", err)
+			return
 		}
-		return nil
+	}
+	err = s.st.Update(func(st *store.State) error {
+		if _, exists := st.Users[aid]; exists {
+			return nil
+		}
+		return st.AddUser(&store.User{AID: aid, Pubkeys: req.Pubkeys})
 	})
+	if errors.Is(err, store.KeyTakenError{}) {
+		httpErr(w, 409, "%v", err)
+		return
+	}
 	if err != nil {
 		httpErr(w, 500, "%v", err)
 		return

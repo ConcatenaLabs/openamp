@@ -383,6 +383,12 @@ type State struct {
 	Height       int64                  `json:"height"`
 	LogHead      string                 `json:"log_head"`
 	LogSeq       uint64                 `json:"log_seq"`
+
+	// pubkeyOwner maps every registered pubkey, in lowercase hex, to its
+	// account id. It is derived from Users: built when the store opens, kept in
+	// step by AddUser, never persisted. indexedUsers is len(Users) as indexed.
+	pubkeyOwner  map[string]string
+	indexedUsers int
 }
 
 type Store struct {
@@ -453,6 +459,7 @@ func Open(dir string) (*Store, error) {
 	if s.state.GatedOrders == nil {
 		s.state.GatedOrders = map[string]*GatedOrder{}
 	}
+	s.state.indexPubkeys()
 	return s, nil
 }
 
@@ -958,11 +965,16 @@ func (s *Store) MarkClawback(id, txid string) error {
 	})
 }
 
-// Update runs fn under the lock and persists the state afterwards.
+// Update runs fn under the lock and persists the state afterwards. An fn that
+// put an account in Users without AddUser gets the pubkey index rebuilt.
 func (s *Store) Update(fn func(*State) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := fn(s.state); err != nil {
+	err := fn(s.state)
+	if len(s.state.Users) != s.state.indexedUsers {
+		s.state.indexPubkeys()
+	}
+	if err != nil {
 		return err
 	}
 	return s.persistLocked()
@@ -1148,6 +1160,56 @@ func CategorySetHash(categories []string) string {
 		h.Write([]byte(c))
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// KeyTakenError refuses a registration whose pubkey already belongs to a
+// different account. The message names no account id.
+type KeyTakenError struct{}
+
+func (KeyTakenError) Error() string { return "pubkey already registered to another account" }
+
+// PubkeyOwner returns the account that already registered pubkey, from the
+// index. Comparison is case-insensitive, so a change of hex case is the same
+// key. The second result is false when no account has it.
+func (st *State) PubkeyOwner(pubkey string) (string, bool) {
+	aid, ok := st.pubkeyOwner[strings.ToLower(pubkey)]
+	return aid, ok
+}
+
+// AddUser registers u and indexes its pubkeys. It returns KeyTakenError, and
+// changes nothing, when one of them already belongs to a different account.
+// Call it inside Update.
+func (st *State) AddUser(u *User) error {
+	for _, pk := range u.Pubkeys {
+		if owner, taken := st.PubkeyOwner(pk); taken && owner != u.AID {
+			return KeyTakenError{}
+		}
+	}
+	st.Users[u.AID] = u
+	for _, pk := range u.Pubkeys {
+		st.pubkeyOwner[strings.ToLower(pk)] = u.AID
+	}
+	st.indexedUsers = len(st.Users)
+	return nil
+}
+
+// indexPubkeys rebuilds the pubkey index from Users. A state document written
+// before keys were unique can name one key on several accounts; the smallest
+// account id is then its owner, so the index does not depend on map order.
+func (st *State) indexPubkeys() {
+	st.pubkeyOwner = make(map[string]string, len(st.Users))
+	st.indexedUsers = len(st.Users)
+	for _, u := range st.Users {
+		if u == nil {
+			continue
+		}
+		for _, pk := range u.Pubkeys {
+			key := strings.ToLower(pk)
+			if owner, seen := st.pubkeyOwner[key]; !seen || u.AID < owner {
+				st.pubkeyOwner[key] = u.AID
+			}
+		}
+	}
 }
 
 // AID derives the account id from a registered pubkey set: 20-byte

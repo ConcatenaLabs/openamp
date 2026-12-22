@@ -151,7 +151,7 @@ func (s *Server) cosignEligibility(out *eligibility, asset *store.Asset, aid, ke
 	if from != "" && sender == nil {
 		return &httpError{404, "unknown sender (from)"}
 	}
-	if user.Frozen && user.AID != asset.IssuerAID {
+	if s.recipientFrozen(user, asset) {
 		out.Code = "frozen"
 		out.Reason = "this account is frozen by the issuer"
 		return nil
@@ -162,7 +162,7 @@ func (s *Server) cosignEligibility(out *eligibility, asset *store.Asset, aid, ke
 		// primary sender. An empty AID matches no record and no rule entry.
 		sender = &store.User{}
 	} else {
-		if sender.Frozen {
+		if s.senderFrozen(sender) {
 			out.Code = "sender_frozen"
 			out.Reason = "the seller's account is frozen by the issuer"
 			return nil

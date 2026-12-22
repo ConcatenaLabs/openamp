@@ -239,6 +239,10 @@ type AddressInfo struct {
 	Unconfidential  string `json:"unconfidential"`
 	ScriptPubKey    string `json:"scriptPubKey"`
 	ConfidentialKey string `json:"confidential_key"` // blinding pubkey (hex), if confidential
+	// IsMine and IsWatchOnly report whether the signing wallet can spend or
+	// watch the address. A missing field decodes as false.
+	IsMine      bool `json:"ismine"`
+	IsWatchOnly bool `json:"iswatchonly"`
 }
 
 func (c *Client) GetAddressInfo(addr string) (*AddressInfo, error) {

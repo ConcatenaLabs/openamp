@@ -142,6 +142,12 @@ type oa4Node struct {
 	blechConf        map[string]string // blech32 addr -> confidential_key
 	blechSeq         int
 	blindCalled      bool // rawblindrawtransaction was invoked
+	// signTouch, when set, rewrites the tx the wallet "signs". nil echoes it.
+	signTouch func(*elements.Tx)
+	mine      map[string]bool   // address -> ismine
+	watch     map[string]bool   // address -> iswatchonly
+	unconf    map[string]string // address -> unconfidential address
+	badAddr   map[string]bool   // address -> getaddressinfo rejects it as invalid
 	// Atomic: the watch-reconcile tests read these while a background
 	// reconcile goroutine is still driving the handler.
 	rescans      atomic.Int32 // count of rescanblockchain calls
@@ -158,6 +164,10 @@ func newOA4Node() *oa4Node {
 		newAddr:    "sqtestchangeaddr",
 		blechAddrs: map[string]string{},
 		blechConf:  map[string]string{},
+		mine:       map[string]bool{},
+		watch:      map[string]bool{},
+		unconf:     map[string]string{},
+		badAddr:    map[string]bool{},
 	}
 }
 
@@ -233,11 +243,24 @@ func (n *oa4Node) handler(w http.ResponseWriter, r *http.Request) {
 	case "getaddressinfo":
 		var addr string
 		_ = json.Unmarshal(req.Params[0], &addr)
-		if spk, ok := n.blechAddrs[addr]; ok {
-			reply(map[string]any{"scriptPubKey": spk, "unconfidential": "", "confidential_key": n.blechConf[addr]})
+		if n.badAddr[addr] {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": nil,
+				"error": map[string]any{"code": -5, "message": "Invalid address"}})
 			return
 		}
-		reply(map[string]any{"scriptPubKey": n.addrSpk[addr], "unconfidential": ""})
+		info := map[string]any{
+			"unconfidential": n.unconf[addr],
+			"ismine":         n.mine[addr],
+			"iswatchonly":    n.watch[addr],
+		}
+		if spk, ok := n.blechAddrs[addr]; ok {
+			info["scriptPubKey"] = spk
+			info["confidential_key"] = n.blechConf[addr]
+			reply(info)
+			return
+		}
+		info["scriptPubKey"] = n.addrSpk[addr]
+		reply(info)
 	case "gettxout":
 		// A non-null result marks the utxo unspent (utxoUnspent guard).
 		reply(map[string]any{"confirmations": 1})
@@ -262,6 +285,16 @@ func (n *oa4Node) handler(w http.ResponseWriter, r *http.Request) {
 	case "signrawtransactionwithwallet":
 		var hexTx string
 		_ = json.Unmarshal(req.Params[0], &hexTx)
+		if n.signTouch != nil {
+			tx, err := elements.DeserializeTx(mustHexBytes(hexTx))
+			if err != nil {
+				reply(map[string]any{"hex": hexTx, "complete": false})
+				return
+			}
+			tx.NormalizeWitness()
+			n.signTouch(tx)
+			hexTx = hex.EncodeToString(tx.Serialize())
+		}
 		reply(map[string]any{"hex": hexTx, "complete": true})
 	case "testmempoolaccept":
 		var txs []string

@@ -22,7 +22,7 @@ The policy key is per-asset (each asset record carries its own `policy_pub`, bou
 
 All under `/openamp` on the live box (Caddy strips the prefix). Public unless noted.
 
-- `POST /v1/users` `{pubkeys:["<64-hex x-only>", ...]}` -> `{aid}`. Idempotent; re-registering an existing AID leaves the server-side record (categories, frozen) untouched (`server.go:173-200`).
+- `POST /v1/users` `{pubkeys:["<64 lowercase hex x-only>"]}` -> `{aid}`. Idempotent; re-registering an existing AID leaves the server-side record (categories, frozen) untouched (`server.go:173-200`). A pubkey already registered to another account is refused (`409`). One key needs no signature, so a wallet that posts this on open keeps working; an account of several keys (at most 16) also needs `sigs`, one BIP340 signature per key over the AID (README, `POST /v1/users`). Accounts that spend from the same key (`pubkeys[0]`) are one holder for every rule.
 - `GET /v1/users/{aid}` -> `{aid, pubkeys, categories[], frozen}` (`server.go:202-215`). NOTE: `categories` and `frozen` are `omitempty` in the store struct (`store.go:22-23`), so they are ABSENT from the JSON when the list is empty or the user is not frozen. Clients must default them (no categories, not frozen), never treat absence as an error.
 - `GET /v1/users/{aid}/address?asset=` -> `{aid, asset, address, script_pubkey, confidential, user_pubkey, transfer_leaf, transfer_control, claw_leaf?, claw_control?}` (`server.go:243-286`; `claw_leaf`/`claw_control` only when the asset has a clawback leaf). Confidential assets return a blech32 address.
 - `GET /v1/users/{aid}/balance?asset=` -> `{aid, asset, atoms, utxos}`; `utxos` is a COUNT. Confirmed-only; no scan height, no pending amounts, no utxo detail (`server.go:288-306`, `enclaveUTXOs` `server.go:439-467`).
@@ -218,7 +218,7 @@ The policy server enforces eligibility; the following are platform-layer records
 
 ### 2.9 Venue API touchpoints (essentials)
 
-- `POST /openamp/v1/users` `{pubkeys:[x-only hex]}` -> `{aid}`. Public, idempotent.
+- `POST /openamp/v1/users` `{pubkeys:[x-only hex]}` -> `{aid}`. Public, idempotent. A pubkey already registered to another account is refused (`409`); a key that is not lowercase hex, or several keys without `sigs`, is refused (`400`).
 - `GET /openamp/v1/users/{aid}` -> `{aid, pubkeys, categories[], frozen}`. Public. `categories`/`frozen` are omitted when empty/false: default them.
 - `GET /openamp/v1/users/{aid}/address?asset=` -> enclave script + leaf/control blocks. Public.
 - `GET /openamp/v1/users/{aid}/balance?asset=` -> `{atoms, utxos}`. Confirmed only. Public.
