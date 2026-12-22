@@ -39,6 +39,15 @@ func main() {
 		capOpKey    = flag.String("capoperatorkey", "", "this server's supply-cap operator key file (default <datadir>/cap-operator.key, made on first start)")
 		onboarding  = flag.String("onboarding", os.Getenv("OPENAMPD_ONBOARDING"), "\"name|url\" of the page where a holder this server's issuers have not approved asks for approval, for an asset that names none of its own")
 		arcaEnclave = retiredArcaEnclave(flag.CommandLine)
+
+		// What a caller of the unauthenticated wallet surface can make this
+		// server do. Zero keeps a default; a negative value turns the limit off.
+		rateLimit     = flag.Int("ratelimit", 0, "wallet-surface requests one source may make per minute (default 300; negative: no limit)")
+		buildLimit    = flag.Int("buildlimit", 0, "of those, registrations and hosted transfer builds per minute per source, and ten times as many for all sources together (default 30; negative: no limit)")
+		pendingLimit  = flag.Int("pendinglimit", 0, "hosted transfer builds that may wait for their signatures at once; past it the oldest is dropped for each new one (default 1000; negative: no limit)")
+		sponsorLimit  = flag.Int("sponsorlimit", 0, "transfers one sender may have this server pay the fee of per hour, with fee_mode sponsor (default 20; negative: no limit)")
+		sponsorBudget = flag.Int("sponsorbudget", 0, "transfers this server pays the fee of per hour for all senders together (default 300; negative: no limit)")
+		proxies       = flag.String("trustedproxies", envOr("OPENAMPD_TRUSTED_PROXIES", "127.0.0.0/8,::1/128"), "comma-separated addresses or CIDR ranges of the reverse proxies in front of this server: a request from one of them is counted against the address it names in X-Forwarded-For")
 	)
 	flag.Parse()
 
@@ -87,12 +96,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	trustedProxies, err := server.ParseTrustedProxies(*proxies)
+	if err != nil {
+		log.Fatalf("-trustedproxies: %v", err)
+	}
 	srv, err := server.New(server.Config{
 		Listen: *listen, IssuerToken: *issuerToken,
 		FeeAsset: *feeAsset, FeeSats: *feeSats, DemoIssuer: *demoIssuer,
 		ElectrsURL: *electrsURL, Signer: *signerName, DampRegistry: *dampReg,
 		TokenTool: *tokenTool, CapOperatorKeyFile: *capOpKey, CapColdKey: *capColdKey,
 		Onboarding: parseOnboarding(*onboarding),
+		Limits: server.Limits{
+			RequestsPerMinute: *rateLimit, BuildsPerMinute: *buildLimit, PendingTransfers: *pendingLimit,
+			SponsoredPerHour: *sponsorLimit, SponsoredBudgetPerHour: *sponsorBudget,
+			TrustedProxies: trustedProxies,
+		},
 	}, st, node, wallet)
 	if err != nil {
 		log.Fatal(err)
@@ -118,8 +136,24 @@ func main() {
 		feeLine = "fee asset " + *feeAsset
 	}
 	log.Printf("openampd listening on %s (%s, fee worth %d reference-unit atoms)", *listen, feeLine, *feeSats)
-	if err := http.ListenAndServe(*listen, srv.Routes()); err != nil {
+	if err := httpServer(*listen, srv.Routes()).ListenAndServe(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+// httpServer is the listener with the timeouts that keep a slow or silent
+// client from holding a connection open: a bound on the time to send the
+// headers and the body, and on an idle keep-alive connection. There is no
+// bound on the time to answer, since an answer may wait for a scan of the
+// node's UTXO set or for a threshold signature.
+func httpServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 	}
 }
 

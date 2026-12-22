@@ -389,7 +389,7 @@ func (s *Server) handleSupplyCapMove(w http.ResponseWriter, r *http.Request) {
 		Token      string  `json:"token"`
 		Entropy    string  `json:"entropy"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -550,7 +550,7 @@ func (s *Server) handleSupplyCapRekey(w http.ResponseWriter, r *http.Request) {
 		NewOperatorKey string `json:"new_operator_key"`
 		NewColdKey     string `json:"new_cold_key"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}

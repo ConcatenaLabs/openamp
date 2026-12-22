@@ -168,7 +168,7 @@ func (s *Server) handleDampPolicyPrepare(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req dampPolicyRequest
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -336,7 +336,7 @@ func (s *Server) handleDampPolicyComplete(w http.ResponseWriter, r *http.Request
 	}
 	id := r.PathValue("id")
 	var req dampPolicyCompleteRequest
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}

@@ -406,6 +406,14 @@ type ConfUnspent struct {
 	AmountBlinder string  `json:"amountblinder"`
 	AssetBlinder  string  `json:"assetblinder"`
 	Spendable     bool    `json:"spendable"`
+	// Confirmations is 0 for an output still in the mempool. The node always
+	// sends it; a row without it is taken as confirmed.
+	Confirmations *int64 `json:"confirmations,omitempty"`
+}
+
+// Unconfirmed reports whether the output is still in the mempool.
+func (u ConfUnspent) Unconfirmed() bool {
+	return u.Confirmations != nil && *u.Confirmations <= 0
 }
 
 // Blinded reports whether this coin is confidential on chain: listunspent has

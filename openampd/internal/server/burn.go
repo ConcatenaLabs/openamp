@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/hex"
+	"math"
 	"net/http"
 	"time"
 
@@ -34,7 +35,7 @@ func (s *Server) handleBurnBuild(w http.ResponseWriter, r *http.Request) {
 		// blinded, since those amounts were private and the change must stay so.
 		Confidential bool `json:"confidential"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -80,6 +81,10 @@ func (s *Server) handleBurnBuild(w http.ResponseWriter, r *http.Request) {
 	utxos, err := s.enclaveUTXOs(holderTree, asset.ID)
 	if err != nil {
 		httpErr(w, 502, "scan: %v", err)
+		return
+	}
+	if req.Atoms > math.MaxUint64-convertAtoms {
+		httpErr(w, 400, "atoms is out of range")
 		return
 	}
 	need := req.Atoms + convertAtoms
@@ -229,16 +234,7 @@ func (s *Server) handleBurnBuild(w http.ResponseWriter, r *http.Request) {
 		enclave: enclaveIdx, sighashes: sighashes, burnAtoms: req.Atoms,
 		userPub: elements.MustHex32(holder.Pubkeys[0]), created: time.Now(), feeMode: req.FeeMode,
 	}
-	s.mu.Lock()
-	for k, p := range s.pending {
-		if time.Since(p.created) > pendingTTL {
-			delete(s.pending, k)
-		}
-	}
-	s.pending[id] = pt
-	s.mu.Unlock()
-	s.st.GCPendingTransfers(pendingTTL)
-	if err := s.st.PutPendingTransfer(pendingRecord(id, pt)); err != nil {
+	if err := s.keepPending(id, pt); err != nil {
 		httpErr(w, 500, "persist pending: %v", err)
 		return
 	}

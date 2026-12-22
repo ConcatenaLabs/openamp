@@ -406,7 +406,7 @@ func (s *Server) handleDampIssuePrepare(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	req := dampIssueRequest{Precision: precisionUnset}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -680,7 +680,7 @@ func (s *Server) handleDampIssueComplete(w http.ResponseWriter, r *http.Request)
 	}
 	id := r.PathValue("id")
 	var req dampCompleteRequest
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}

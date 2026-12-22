@@ -98,7 +98,7 @@ func (s *Server) handlePledgeCreate(w http.ResponseWriter, r *http.Request) {
 		Maturity  int64  `json:"maturity_height"`
 		Note      string `json:"note"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -159,13 +159,6 @@ func (s *Server) handlePledgeCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	balances, err := s.holderBalances(asset)
-	if err != nil {
-		httpErr(w, 502, "holder scan: %v", err)
-		return
-	}
-	have := peerBalance(balances, peers, req.HolderAID)
-
 	height, err := s.node.GetBlockCount()
 	if err != nil {
 		httpErr(w, 502, "chain height: %v", err)
@@ -173,6 +166,19 @@ func (s *Server) handlePledgeCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Maturity <= height {
 		httpErr(w, 400, "maturity_height %d is not in the future (tip is %d)", req.Maturity, height)
+		return
+	}
+
+	// A pledge and a transfer out of the same enclave are decisions about the
+	// same atoms, so they take the asset's lock in turn: whichever is recorded
+	// first, the other is judged with it. The holdings are read under the
+	// lock, with the records that were in flight just before.
+	unlock := s.lockAsset(asset.ID)
+	defer unlock()
+	in := &policyInputs{now: s.now().Unix(), haveNow: true}
+	in.pending = s.pendingRecords(asset.ID, in.now)
+	if in.view, err = s.holderView(asset); err != nil {
+		httpErr(w, 502, "holder scan: %v", err)
 		return
 	}
 
@@ -186,12 +192,20 @@ func (s *Server) handlePledgeCreate(w http.ResponseWriter, r *http.Request) {
 		if st.Pledges == nil {
 			st.Pledges = map[string]*store.Pledge{}
 		}
-		// Free balance: what the holder actually has on chain, minus what earlier
-		// pledges already spoke for. Two lenders must not be told they hold a
-		// claim on the same atoms, so this is judged in the update that records
-		// the pledge: two requests at once cannot both see the atoms free.
-		already := pledgedAcross(st, asset.ID, enclavePeers(st, holder))
-		if free := saturatingSub(have, already); free < req.Atoms {
+		// Free balance: what the holder has confirmed on chain, minus what its
+		// transfers in flight are about to take and what earlier pledges
+		// already spoke for. Two lenders must not be told they hold a claim on
+		// the same atoms, nor one lender a claim on atoms already on their way
+		// out, so this is judged in the update that records the pledge.
+		peers := enclavePeers(st, holder)
+		have := peerBalance(in.view.balances, peers, req.HolderAID)
+		leaving := in.flight(st, &movement{asset: asset, sender: holder}, peers, groupEnclaves(st)).leaving
+		already := pledgedAcross(st, asset.ID, peers)
+		if free := saturatingSub(saturatingSub(have, leaving), already); free < req.Atoms {
+			if leaving > 0 {
+				return &httpError{409, fmt.Sprintf("holder has %d atoms confirmed, %d leaving in transfers not confirmed yet "+
+					"and %d already pledged, so only %d are free; cannot pledge %d", have, leaving, already, free, req.Atoms)}
+			}
 			return &httpError{409, fmt.Sprintf("holder has %d atoms confirmed and %d already pledged, "+
 				"so only %d are free; cannot pledge %d", have, already, free, req.Atoms)}
 		}
@@ -259,7 +273,7 @@ func (s *Server) handlePledgeRelease(w http.ResponseWriter, r *http.Request) {
 		Force      bool   `json:"force"`
 		Reason     string `json:"reason"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -335,7 +349,7 @@ func (s *Server) handlePledgeSeize(w http.ResponseWriter, r *http.Request) {
 		LenderSig string `json:"lender_sig"`
 		HolderSig string `json:"holder_sig"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -606,7 +620,7 @@ func (s *Server) handlePledgeSeize(w http.ResponseWriter, r *http.Request) {
 	}
 	// The pledge is marked seized only after the sweep is actually on the
 	// network. A failed broadcast must leave the collateral locked, not lost.
-	if err := s.markPledgeSeized(id, txid, req.Reason); err != nil {
+	if err := s.markPledgeSeized(id, txid, req.Reason, txInputs(tx)); err != nil {
 		httpErr(w, 500, "%v", err)
 		return
 	}
@@ -617,7 +631,13 @@ func (s *Server) handlePledgeSeize(w http.ResponseWriter, r *http.Request) {
 
 // markPledgeSeized closes a pledge once its sweep is on the network. Shared
 // with the external-issuer completion path in issue.go.
-func (s *Server) markPledgeSeized(id, txid, reason string) error {
+//
+// Closing the pledge frees the collateral in the rules at once, while the
+// chain goes on showing it at the holder until the sweep confirms. The sweep
+// is therefore recorded as a movement in flight out of the holder's enclave,
+// in the same update: what the pledge no longer holds back, the record does.
+// It counts for no velocity (Atoms is zero): the holder did not send it.
+func (s *Server) markPledgeSeized(id, txid, reason string, inputs []string) error {
 	return s.st.Update(func(st *store.State) error {
 		q, ok := st.Pledges[id]
 		if !ok {
@@ -626,6 +646,11 @@ func (s *Server) markPledgeSeized(id, txid, reason string) error {
 		q.State = store.PledgeSeized
 		q.RepaidTx = txid
 		q.Note = reason
+		st.Transfers = append(st.Transfers, store.TransferRecord{
+			Txid: txid, Asset: q.AssetID, SenderAID: q.Holder, Height: -1,
+			Kind: "pledge-seize", ID: id, Inputs: inputs,
+			Out: q.Atoms, Recipients: map[string]uint64{q.Lender: q.Atoms},
+		})
 		return nil
 	})
 }
