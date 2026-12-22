@@ -147,6 +147,7 @@ type oa4Node struct {
 	mine      map[string]bool   // address -> ismine
 	watch     map[string]bool   // address -> iswatchonly
 	unconf    map[string]string // address -> unconfidential address
+	badAddr   map[string]bool   // address -> getaddressinfo rejects it as invalid
 	// Atomic: the watch-reconcile tests read these while a background
 	// reconcile goroutine is still driving the handler.
 	rescans      atomic.Int32 // count of rescanblockchain calls
@@ -166,6 +167,7 @@ func newOA4Node() *oa4Node {
 		mine:       map[string]bool{},
 		watch:      map[string]bool{},
 		unconf:     map[string]string{},
+		badAddr:    map[string]bool{},
 	}
 }
 
@@ -241,6 +243,11 @@ func (n *oa4Node) handler(w http.ResponseWriter, r *http.Request) {
 	case "getaddressinfo":
 		var addr string
 		_ = json.Unmarshal(req.Params[0], &addr)
+		if n.badAddr[addr] {
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": nil,
+				"error": map[string]any{"code": -5, "message": "Invalid address"}})
+			return
+		}
 		info := map[string]any{
 			"unconfidential": n.unconf[addr],
 			"ismine":         n.mine[addr],

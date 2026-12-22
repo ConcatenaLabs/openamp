@@ -2,17 +2,51 @@ package server
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/ConcatenaLabs/openamp/openampd/internal/elements"
 	"github.com/ConcatenaLabs/openamp/openampd/internal/store"
 )
 
 func callRegister(t *testing.T, s *Server, pubkeys []string) (int, string) {
 	t.Helper()
-	b, err := json.Marshal(map[string]any{"pubkeys": pubkeys})
+	return postRegister(t, s, map[string]any{"pubkeys": pubkeys})
+}
+
+func callRegisterSigned(t *testing.T, s *Server, pubkeys, sigs []string) (int, string) {
+	t.Helper()
+	return postRegister(t, s, map[string]any{"pubkeys": pubkeys, "sigs": sigs})
+}
+
+// registerSigs is each key's signature over the account of all of them, with
+// the private keys oa3Xonly remembered.
+func registerSigs(t *testing.T, pubkeys ...string) []string {
+	t.Helper()
+	digest, err := RegisterDigest(store.AID(pubkeys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sigs []string
+	for _, pk := range pubkeys {
+		testKeysMu.Lock()
+		priv := testKeys[strings.ToLower(pk)]
+		testKeysMu.Unlock()
+		sig, err := elements.SignSchnorr(priv, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sigs = append(sigs, hex.EncodeToString(sig))
+	}
+	return sigs
+}
+
+func postRegister(t *testing.T, s *Server, req map[string]any) (int, string) {
+	t.Helper()
+	b, err := json.Marshal(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +117,7 @@ func TestRegister_RejectsKeyAlreadyOnAnotherAccount(t *testing.T) {
 	})
 
 	a, b := oa3Xonly(t), oa3Xonly(t)
-	code, body = callRegister(t, s, []string{a, b})
+	code, body = callRegisterSigned(t, s, []string{a, b}, registerSigs(t, a, b))
 	if code != 200 {
 		t.Fatalf("two-key register: %d %s", code, body)
 	}
@@ -94,7 +128,7 @@ func TestRegister_RejectsKeyAlreadyOnAnotherAccount(t *testing.T) {
 	}
 
 	dummy := oa3Xonly(t)
-	code, body = callRegister(t, s, []string{key, dummy})
+	code, body = callRegisterSigned(t, s, []string{key, dummy}, registerSigs(t, key, dummy))
 	if code != 409 || !strings.Contains(body, "pubkey already registered to another account") {
 		t.Fatalf("alias register: %d %s", code, body)
 	}
@@ -105,13 +139,13 @@ func TestRegister_RejectsKeyAlreadyOnAnotherAccount(t *testing.T) {
 		}
 	})
 
-	code, body = callRegister(t, s, []string{dummy, key})
+	code, body = callRegisterSigned(t, s, []string{dummy, key}, registerSigs(t, dummy, key))
 	if code != 409 || !strings.Contains(body, "pubkey already registered to another account") {
 		t.Fatalf("alias with the key second: %d %s", code, body)
 	}
 
 	code, body = callRegister(t, s, []string{strings.ToUpper(key)})
-	if code != 409 || !strings.Contains(body, "pubkey already registered to another account") {
+	if code != 400 || !strings.Contains(body, "lowercase") {
 		t.Fatalf("same key, different hex case: %d %s", code, body)
 	}
 
@@ -134,6 +168,121 @@ func TestRegister_RejectsKeyAlreadyOnAnotherAccount(t *testing.T) {
 			t.Fatal("legacy alias was dropped")
 		}
 	})
+}
+
+// Nobody can register a key they do not hold: every list that names the
+// victim's key without its signature is refused, and the victim's own plain
+// registration then succeeds.
+func TestRegister_UnprovenKeyCannotLockOutItsOwner(t *testing.T) {
+	s, st, _ := newOA3Server(t)
+	x, other := oa3Xonly(t), oa3Xonly(t)
+	// A key whose hex has letters, so its uppercase form differs.
+	v := oa3Xonly(t)
+	for strings.ToUpper(v) == v {
+		v = oa3Xonly(t)
+	}
+	upper := strings.ToUpper(v)
+	xSig := func(pubkeys ...string) string {
+		digest, err := RegisterDigest(store.AID(pubkeys))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := elements.SignSchnorr(testKeys[x], digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hex.EncodeToString(sig)
+	}
+	for _, c := range []struct {
+		name    string
+		pubkeys []string
+		sigs    []string
+	}{
+		{"uppercase", []string{upper}, nil},
+		{"uppercase, signed", []string{upper}, registerSigs(t, upper)},
+		{"repeated", []string{v, v}, nil},
+		{"repeated, signed", []string{v, v}, registerSigs(t, v, v)},
+		{"repeated in another case", []string{v, upper}, nil},
+		{"first of two", []string{v, x}, nil},
+		{"second of two", []string{x, v}, nil},
+		{"only the other key signs", []string{x, v}, []string{xSig(x, v)}},
+		{"the other key signs for both", []string{x, v}, []string{xSig(x, v), xSig(x, v)}},
+		{"empty signature", []string{x, v}, []string{xSig(x, v), ""}},
+		{"signatures in the wrong order", []string{x, v}, registerSigs(t, v, x)},
+		{"signatures over another account", []string{x, v}, registerSigs(t, x, v, other)[:2]},
+		{"one key with a wrong signature", []string{v}, []string{xSig(v)}},
+	} {
+		if code, body := callRegisterSigned(t, s, c.pubkeys, c.sigs); code != 400 {
+			t.Fatalf("%s: want 400, got %d %s", c.name, code, body)
+		}
+	}
+	st.View(func(state *store.State) {
+		if len(state.Users) != 0 {
+			t.Fatalf("a refused registration was stored: %d accounts", len(state.Users))
+		}
+	})
+
+	// The body live wallets send, byte for byte.
+	rec := httptest.NewRecorder()
+	s.handleRegister(rec, httptest.NewRequest("POST", "/v1/users", strings.NewReader(`{"pubkeys":["`+v+`"]}`)))
+	if want := `{"aid":"` + store.AID([]string{v}) + `"}`; rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != want {
+		t.Fatalf("the owner's registration: %d %s, want %s", rec.Code, rec.Body.String(), want)
+	}
+}
+
+func TestRegister_SignedMultiKeyAccount(t *testing.T) {
+	s, st, _ := newOA3Server(t)
+	a, b := oa3Xonly(t), oa3Xonly(t)
+	code, body := callRegisterSigned(t, s, []string{a, b}, registerSigs(t, a, b))
+	if code != 200 || registeredAID(t, body) != store.AID([]string{a, b}) {
+		t.Fatalf("signed registration: %d %s", code, body)
+	}
+	st.View(func(state *store.State) {
+		u := state.Users[store.AID([]string{a, b})]
+		if u == nil || len(u.Pubkeys) != 2 || u.Pubkeys[0] != a {
+			t.Fatalf("stored %+v, want %s active", u, a)
+		}
+	})
+	if code, body := callRegister(t, s, []string{a, b}); code != 200 {
+		t.Fatalf("repeating it needs no signatures: %d %s", code, body)
+	}
+
+	var many []string
+	for i := 0; i < maxRegisterKeys+1; i++ {
+		many = append(many, oa3Xonly(t))
+	}
+	if code, body := callRegisterSigned(t, s, many, registerSigs(t, many...)); code != 400 {
+		t.Fatalf("%d keys: want 400, got %d %s", len(many), code, body)
+	}
+	many = many[:maxRegisterKeys]
+	if code, body := callRegisterSigned(t, s, many, registerSigs(t, many...)); code != 200 {
+		t.Fatalf("%d keys: want 200, got %d %s", len(many), code, body)
+	}
+}
+
+// An account stored before keys had to be lowercase still answers to its own
+// key list, and to nothing else.
+func TestRegister_ExistingUppercaseAccountStaysIdempotent(t *testing.T) {
+	s, st, _ := newOA3Server(t)
+	upper := strings.ToUpper(oa3Xonly(t))
+	old := insertUser(t, st, []string{upper})
+	if code, body := callRegister(t, s, []string{upper}); code != 200 || registeredAID(t, body) != old.AID {
+		t.Fatalf("existing account: %d %s", code, body)
+	}
+	if code, body := callRegister(t, s, []string{strings.ToLower(upper)}); code != 409 {
+		t.Fatalf("the same key as a second account: %d %s", code, body)
+	}
+}
+
+func TestRegister_BodyIsBounded(t *testing.T) {
+	s, _, _ := newOA3Server(t)
+	keys := make([]string, 2000)
+	for i := range keys {
+		keys[i] = strings.Repeat("ab", 32)
+	}
+	if code, body := callRegister(t, s, keys); code != 413 {
+		t.Fatalf("want 413, got %d %s", code, body)
+	}
 }
 
 func TestAlias_FreezeVelocityVestingPledgeFollowTheEnclaveKey(t *testing.T) {

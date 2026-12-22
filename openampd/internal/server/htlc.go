@@ -144,10 +144,10 @@ func (s *Server) admitHTLCOutputs(tx *elements.Tx, asset *store.Asset, sender *s
 		if buyer == nil {
 			return nil, nil, refuseCode("unregistered", "HTLC output %d: the buyer is not registered", o.Output)
 		}
-		if buyer.AID == sender.AID {
+		if s.peersOf(sender)[buyer.AID] {
 			return nil, nil, refuseCode("htlc", "HTLC output %d: the buyer is the seller", o.Output)
 		}
-		if buyer.Frozen && buyer.AID != asset.IssuerAID {
+		if s.recipientFrozen(buyer, asset) {
 			return nil, nil, refuseCode("frozen", "HTLC output %d: the buyer is frozen", o.Output)
 		}
 		tree, err := s.htlcTree(asset, sender, buyer, hash, o.TSeq, value)

@@ -119,7 +119,7 @@ func (s *Server) handlePledgeCreate(w http.ResponseWriter, r *http.Request) {
 	// the collateral already sits, the lender's is the only place a seizure is
 	// allowed to deliver it. Refusing here rather than at seizure time means a
 	// lender cannot discover on default that they were never able to be paid.
-	_, _, asset, err := s.enclaveFor(req.HolderAID, req.Asset)
+	_, holder, asset, err := s.enclaveFor(req.HolderAID, req.Asset)
 	if err != nil {
 		httpErr(w, 404, "%v", err)
 		return
@@ -129,6 +129,13 @@ func (s *Server) handlePledgeCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, _, _, err := s.enclaveFor(req.LenderAID, req.Asset); err != nil {
 		httpErr(w, 404, "lender: %v", err)
+		return
+	}
+	// Every account on the holder's key holds the same coins, so the holder is
+	// all of them: for a freeze, for the balance and for what is pledged.
+	peers := s.peersOf(holder)
+	if peers[req.LenderAID] {
+		httpErr(w, 400, "holder and lender cannot be the same party")
 		return
 	}
 
@@ -147,37 +154,17 @@ func (s *Server) handlePledgeCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var holderFrozen bool
-	s.st.View(func(st *store.State) {
-		if u, ok := st.Users[req.HolderAID]; ok {
-			holderFrozen = u.Frozen
-		}
-	})
-	if holderFrozen {
+	if s.senderFrozen(holder) {
 		httpErr(w, 409, "the holder is frozen; their collateral cannot be delivered on default")
 		return
 	}
 
-	// Free balance: what the holder actually has on chain, minus what earlier
-	// pledges already spoke for. Two lenders must not be told they hold a claim
-	// on the same atoms.
 	balances, err := s.holderBalances(asset)
 	if err != nil {
 		httpErr(w, 502, "holder scan: %v", err)
 		return
 	}
-	have := balances[req.HolderAID]
-	var already uint64
-	s.st.View(func(st *store.State) {
-		already = store.PledgedAtoms(st, asset.ID, req.HolderAID)
-	})
-	free := saturatingSub(have, already)
-	if free < req.Atoms {
-		httpErr(w, 409, "holder has %d atoms confirmed and %d already pledged, "+
-			"so only %d are free; cannot pledge %d",
-			have, already, free, req.Atoms)
-		return
-	}
+	have := peerBalance(balances, peers, req.HolderAID)
 
 	height, err := s.node.GetBlockCount()
 	if err != nil {
@@ -199,9 +186,22 @@ func (s *Server) handlePledgeCreate(w http.ResponseWriter, r *http.Request) {
 		if st.Pledges == nil {
 			st.Pledges = map[string]*store.Pledge{}
 		}
+		// Free balance: what the holder actually has on chain, minus what earlier
+		// pledges already spoke for. Two lenders must not be told they hold a
+		// claim on the same atoms, so this is judged in the update that records
+		// the pledge: two requests at once cannot both see the atoms free.
+		already := pledgedAcross(st, asset.ID, enclavePeers(st, holder))
+		if free := saturatingSub(have, already); free < req.Atoms {
+			return &httpError{409, fmt.Sprintf("holder has %d atoms confirmed and %d already pledged, "+
+				"so only %d are free; cannot pledge %d", have, already, free, req.Atoms)}
+		}
 		st.Pledges[p.ID] = p
 		return nil
 	}); err != nil {
+		if e, ok := err.(*httpError); ok {
+			httpErr(w, e.status, "%s", e.msg)
+			return
+		}
 		httpErr(w, 500, "%v", err)
 		return
 	}

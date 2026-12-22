@@ -119,6 +119,19 @@ func TestPayment_RejectsWalletOwnedFromAddress(t *testing.T) {
 	})
 }
 
+// A from_address the node cannot parse is the caller's mistake, not the
+// server's.
+func TestPayment_MalformedFromAddressIs400(t *testing.T) {
+	f := newOA4Fixture(t)
+	f.node.badAddr["not-an-address"] = true
+	req := paymentBody(f)
+	req["payment"].(map[string]any)["from_address"] = "not-an-address"
+	code, _, body := callBuild(t, f.s, req)
+	if code != 400 || !strings.Contains(body, "payment from_address") {
+		t.Fatalf("want 400 for a malformed from_address, got %d %s", code, body)
+	}
+}
+
 func TestPayment_WalletSignatureOnPaymentInputIsNotBroadcast(t *testing.T) {
 	f := newOA4Fixture(t)
 	code, resp, body := callBuild(t, f.s, paymentBody(f))
