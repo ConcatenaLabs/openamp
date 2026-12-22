@@ -53,7 +53,7 @@ Base URL of the public testnet instance: `https://sequentiatestnet.com/openamp` 
 | `GET /v1/log` | The transparency log (JSON lines) |
 | `GET /v1/eligibility?asset=<id>&aid=<aid>` | May this party receive the asset now, and if not, why and where to ask the issuer (also `key=`, `atoms=`, `from=`) |
 
-**`POST /v1/users`**, body `{"pubkeys": ["<x-only hex>", ...]}`, response `{"aid": "<40-char hex>"}`. The AID is `sha256("openamp-aid-v1" || sorted pubkey hex)` truncated to 20 bytes. Registering the same key set twice returns the same AID. `pubkeys[0]` is the active enclave key.
+**`POST /v1/users`**, body `{"pubkeys": ["<x-only hex>", ...]}`, response `{"aid": "<40-char hex>"}`. The AID is `sha256("openamp-aid-v1" || sorted pubkey hex)` truncated to 20 bytes. Registering the same key set twice returns the same AID and leaves the stored record untouched. `pubkeys[0]` is the active enclave key. A pubkey that already belongs to another account is refused; the body stays the pubkey list, with no signature, so existing wallets keep working. A freeze, a velocity limit, a vest and a pledge on an account also bind every other account that spends from that same key.
 
 **`GET /v1/users/{aid}/address?asset=<id>`** returns everything a wallet needs to receive and later spend from its enclave. With `&confidential=1` the primary `address` is the blinded (blech32) form instead; either way both forms are returned, and either way the server imports the enclave script and its blinding key into the watch wallet so later blinded receipts to this enclave stay readable:
 

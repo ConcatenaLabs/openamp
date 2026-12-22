@@ -1150,6 +1150,32 @@ func CategorySetHash(categories []string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// KeyTakenError refuses a registration whose pubkey already belongs to a
+// different account. The message names no account id.
+type KeyTakenError struct{}
+
+func (KeyTakenError) Error() string { return "pubkey already registered to another account" }
+
+// PubkeyOwner returns the account that already registered pubkey. Comparison
+// is case-insensitive, so a change of hex case is the same key. The second
+// result is false when no account has it.
+func PubkeyOwner(st *State, pubkey string) (string, bool) {
+	if st == nil {
+		return "", false
+	}
+	for _, u := range st.Users {
+		if u == nil {
+			continue
+		}
+		for _, pk := range u.Pubkeys {
+			if strings.EqualFold(pk, pubkey) {
+				return u.AID, true
+			}
+		}
+	}
+	return "", false
+}
+
 // AID derives the account id from a registered pubkey set: 20-byte
 // hash160-style id over the sorted x-only keys (hex).
 func AID(pubkeys []string) string {

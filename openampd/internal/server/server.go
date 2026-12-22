@@ -53,6 +53,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -327,6 +328,14 @@ func refuseCode(code, format string, args ...any) error {
 
 // --- simple handlers ---------------------------------------------------------
 
+// handleRegister accepts {"pubkeys": ["<x-only hex>", ...]}. sequentia-web-wallet,
+// sequentia-extension and ambra post that body and check the returned account
+// id, so the body stays the pubkey list alone, with no signature. Repeating the
+// same pubkey set (any order) returns the same account id and leaves the stored
+// record, including categories and freeze, untouched. A pubkey that already
+// belongs to a different account is refused: the enclave script is derived from
+// pubkeys[0] alone, and a second account reusing that key would spend the same
+// coins under a new account id.
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Pubkeys []string `json:"pubkeys"`
@@ -343,11 +352,21 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	aid := store.AID(req.Pubkeys)
 	err := s.st.Update(func(st *store.State) error {
-		if _, exists := st.Users[aid]; !exists {
-			st.Users[aid] = &store.User{AID: aid, Pubkeys: req.Pubkeys}
+		if _, exists := st.Users[aid]; exists {
+			return nil
 		}
+		for _, pk := range req.Pubkeys {
+			if owner, taken := store.PubkeyOwner(st, pk); taken && owner != aid {
+				return store.KeyTakenError{}
+			}
+		}
+		st.Users[aid] = &store.User{AID: aid, Pubkeys: req.Pubkeys}
 		return nil
 	})
+	if errors.Is(err, store.KeyTakenError{}) {
+		httpErr(w, 409, "%v", err)
+		return
+	}
 	if err != nil {
 		httpErr(w, 500, "%v", err)
 		return
