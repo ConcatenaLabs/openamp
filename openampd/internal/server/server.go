@@ -51,6 +51,8 @@ package server
 import (
 	"cmp"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -100,6 +102,9 @@ type Config struct {
 	// held off this server, which can replace the operator key. An issuance
 	// may name its own.
 	CapColdKey string
+	// Limits bounds what callers of the unauthenticated wallet surface can
+	// make this server do (limits.go). The zero value is the defaults.
+	Limits Limits
 }
 
 type Server struct {
@@ -115,6 +120,13 @@ type Server struct {
 
 	mu      sync.Mutex
 	pending map[string]*pendingTransfer
+	// assetLocks holds one lock per asset: the decisions that record a
+	// movement of an asset run one at a time (policy.go). Guarded by mu.
+	assetLocks map[string]*sync.Mutex
+
+	// gate holds the limiters of the wallet surface, made on first use.
+	gatesOnce sync.Once
+	gate      *gates
 
 	// watchReconcile guards the watch-wallet rescan reconcile (W-5c) to at
 	// most one run per process start.
@@ -211,20 +223,25 @@ func New(cfg Config, st *store.Store, node, wallet *rpc.Client) (*Server, error)
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/users", s.handleRegister)
-	mux.HandleFunc("GET /v1/users/{aid}", s.handleUser)
-	mux.HandleFunc("GET /v1/users/{aid}/address", s.handleAddress)
-	mux.HandleFunc("GET /v1/users/{aid}/balance", s.handleBalance)
-	mux.HandleFunc("POST /v1/transfers", s.handleTransferBuild)
-	mux.HandleFunc("POST /v1/transfers/{id}/complete", s.handleTransferComplete)
-	mux.HandleFunc("POST /v1/cosign", s.handleCosign)
-	mux.HandleFunc("POST /v1/check", s.handleCheck)
-	mux.HandleFunc("GET /v1/assets", s.handleAssets)
-	mux.HandleFunc("GET /v1/assets/{id}", s.handleAsset)
-	mux.HandleFunc("GET /v1/supply", s.handleSupply)
-	mux.HandleFunc("GET /v1/snapshots", s.handleSnapshotGet)
-	mux.HandleFunc("GET /v1/log", s.handleLog)
-	mux.HandleFunc("GET /v1/eligibility", s.handleEligibility)
+	// The wallet surface is open to anyone, so every request on it is counted
+	// against its source, and the two that create something (an account, a
+	// hosted build) against a tighter allowance as well (limits.go).
+	wallet := func(pattern string, h http.HandlerFunc) { mux.HandleFunc(pattern, s.limited(false, h)) }
+	build := func(pattern string, h http.HandlerFunc) { mux.HandleFunc(pattern, s.limited(true, h)) }
+	build("POST /v1/users", s.handleRegister)
+	wallet("GET /v1/users/{aid}", s.handleUser)
+	wallet("GET /v1/users/{aid}/address", s.handleAddress)
+	wallet("GET /v1/users/{aid}/balance", s.handleBalance)
+	build("POST /v1/transfers", s.handleTransferBuild)
+	wallet("POST /v1/transfers/{id}/complete", s.handleTransferComplete)
+	wallet("POST /v1/cosign", s.handleCosign)
+	wallet("POST /v1/check", s.handleCheck)
+	wallet("GET /v1/assets", s.handleAssets)
+	wallet("GET /v1/assets/{id}", s.handleAsset)
+	wallet("GET /v1/supply", s.handleSupply)
+	wallet("GET /v1/snapshots", s.handleSnapshotGet)
+	wallet("GET /v1/log", s.handleLog)
+	wallet("GET /v1/eligibility", s.handleEligibility)
 
 	mux.HandleFunc("POST /v1/issuer/assets", s.issuerAuth(s.handleIssue))
 	mux.HandleFunc("POST /v1/issuer/damp-assets", s.issuerAuth(s.handleDampIssuePrepare))
@@ -260,7 +277,7 @@ func (s *Server) Routes() http.Handler {
 func (s *Server) issuerAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if s.cfg.IssuerToken == "" || tok != s.cfg.IssuerToken {
+		if !tokenMatches(s.cfg.IssuerToken, tok) {
 			httpErr(w, http.StatusUnauthorized, "issuer token required")
 			return
 		}
@@ -268,7 +285,30 @@ func (s *Server) issuerAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// tokenMatches reports whether got is the configured token. The comparison
+// takes the same time wherever the two first differ, so the time a refusal
+// takes tells a caller nothing about the token. Both are hashed first, which
+// makes them the same length whatever was sent. An unset token matches
+// nothing: the issuer API stays locked.
+func tokenMatches(want, got string) bool {
+	if want == "" {
+		return false
+	}
+	w, g := sha256.Sum256([]byte(want)), sha256.Sum256([]byte(got))
+	return subtle.ConstantTimeCompare(w[:], g[:]) == 1
+}
+
+// httpErr answers with code and the message. An argument that carries a
+// status of its own (httpError, such as a body past its limit) is answered
+// with that status instead.
 func httpErr(w http.ResponseWriter, code int, msg string, args ...any) {
+	for _, a := range args {
+		var he *httpError
+		if err, ok := a.(error); ok && errors.As(err, &he) {
+			code = he.status
+			break
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(map[string]string{"error": fmt.Sprintf(msg, args...)})
@@ -279,11 +319,30 @@ func httpJSON(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-func decodeBody(r *http.Request, v any) error {
+// decodeBody reads a JSON request body into v, refusing unknown fields and a
+// body past the limit of its surface: an issuer request may carry a holder
+// list, a wallet request carries one transaction at most.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any) error {
+	limit := int64(maxWalletBody)
+	if strings.HasPrefix(r.URL.Path, "/v1/issuer/") {
+		limit = maxIssuerBody
+	}
+	return decodeBodyLimit(w, r, v, limit)
+}
+
+// decodeBodyLimit is decodeBody with the limit given. A body past it comes
+// back as a 413 (httpErr answers an httpError with its own status).
+func decodeBodyLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	defer r.Body.Close()
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(v)
+	err := dec.Decode(v)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return &httpError{http.StatusRequestEntityTooLarge, fmt.Sprintf("the request body exceeds %d bytes", tooLarge.Limit)}
+	}
+	return err
 }
 
 // mempoolGate is the pre-broadcast safety gate (W-1): it runs testmempoolaccept
@@ -338,27 +397,53 @@ const (
 	maxRegisterKeys = 16
 	// tagRegister domain-separates a registration signature from every other
 	// signature an enclave key makes.
-	tagRegister = "openamp-register-v1"
+	tagRegister = "openamp-register-v2"
 )
 
-// RegisterDigest is what each key of a multi-key registration signs to prove
-// its holder agrees to the account: tagged_hash("openamp-register-v1", aid (20
-// bytes)). The aid commits to the whole key set, so a signature is good for no
-// other set.
-func RegisterDigest(aid string) ([32]byte, error) {
-	id, err := hex.DecodeString(aid)
-	if err != nil || len(id) != 20 {
-		return [32]byte{}, fmt.Errorf("aid must be 40 hex characters")
+// validXOnly reports whether pk is the hex of an x-only public key: 32 bytes
+// that are the x coordinate of a point on the curve. About half of all 32-byte
+// strings are not, and nothing can be signed for one or derived from one.
+func validXOnly(pk string) bool {
+	b, err := hex.DecodeString(pk)
+	if err != nil || len(b) != 32 {
+		return false
 	}
-	return taggedHash(tagRegister, id), nil
+	_, err = schnorr.ParsePubKey(b)
+	return err == nil
+}
+
+// RegisterDigest is what each key of a multi-key registration signs to prove
+// its holder agrees to the account: tagged_hash("openamp-register-v2", aid (20
+// bytes) || the pubkeys in the order of the list (32 bytes each)).
+//
+// The account id commits to the key set and nothing else: it is the same
+// whichever key comes first. The enclave is derived from pubkeys[0] alone, so
+// a signature over the id would let any one of the keys, or anyone who saw the
+// signatures, register the account with a different key in control of its
+// coins. Signing the list in its order closes that: the signatures are good
+// for this account with this active key and for no other.
+func RegisterDigest(pubkeys []string) ([32]byte, error) {
+	msg, err := hex.DecodeString(store.AID(pubkeys))
+	if err != nil || len(msg) != 20 {
+		return [32]byte{}, fmt.Errorf("account id must be 40 hex characters")
+	}
+	for _, pk := range pubkeys {
+		b, err := hex.DecodeString(pk)
+		if err != nil || len(b) != 32 {
+			return [32]byte{}, fmt.Errorf("pubkey %s must be 64 hex characters", pk)
+		}
+		msg = append(msg, b...)
+	}
+	return taggedHash(tagRegister, msg), nil
 }
 
 // checkNewRegistration judges the key list of an account that does not exist
 // yet. Every key is lowercase hex and named once. One key needs no signature.
-// More than one needs a signature by each, in the order of pubkeys, or anyone
-// could register somebody else's key inside a list of their own and lock its
-// owner out. Signatures that are sent are always checked.
-func checkNewRegistration(aid string, pubkeys, sigs []string) error {
+// More than one needs a signature by each, in the order of pubkeys and over
+// that order, or anyone could register somebody else's key inside a list of
+// their own and lock its owner out, or put a key of their choice first.
+// Signatures that are sent are always checked.
+func checkNewRegistration(pubkeys, sigs []string) error {
 	if len(pubkeys) > maxRegisterKeys {
 		return fmt.Errorf("at most %d pubkeys per account", maxRegisterKeys)
 	}
@@ -376,9 +461,9 @@ func checkNewRegistration(aid string, pubkeys, sigs []string) error {
 		return nil
 	}
 	if len(sigs) != len(pubkeys) {
-		return fmt.Errorf("an account of several pubkeys needs sigs: one signature per pubkey, in the same order, over tagged_hash(\"%s\", aid)", tagRegister)
+		return fmt.Errorf("an account of several pubkeys needs sigs: one signature per pubkey, in the same order, over tagged_hash(\"%s\", aid || pubkeys in that order)", tagRegister)
 	}
-	digest, err := RegisterDigest(aid)
+	digest, err := RegisterDigest(pubkeys)
 	if err != nil {
 		return err
 	}
@@ -389,7 +474,7 @@ func checkNewRegistration(aid string, pubkeys, sigs []string) error {
 		}
 		sig, err := schnorr.ParseSignature(mustHexBytes(sigs[i]))
 		if err != nil || !sig.Verify(digest[:], pub) {
-			return fmt.Errorf("sigs[%d] is not a signature by pubkey %s over this account", i, pk)
+			return fmt.Errorf("sigs[%d] is not a signature by pubkey %s over this account and key order", i, pk)
 		}
 	}
 	return nil
@@ -398,22 +483,22 @@ func checkNewRegistration(aid string, pubkeys, sigs []string) error {
 // handleRegister accepts {"pubkeys": ["<x-only hex>"]}, the body
 // sequentia-web-wallet, sequentia-extension and ambra post, and answers with
 // the account id. An account of several keys also carries "sigs"
-// (checkNewRegistration). Repeating the key set of an existing account (any
-// order) returns the same account id and leaves the stored record, including
-// categories and freeze, untouched. A pubkey that already belongs to a
-// different account is refused: the enclave script is derived from pubkeys[0]
-// alone, and a second account reusing that key would spend the same coins under
-// a new account id.
+// (checkNewRegistration). Every key must be a point on the curve: a key that
+// is not can sign nothing, and no covenant address can be derived for it.
+// Repeating the key set of an existing account (any order) returns the same
+// account id and leaves the stored record, including categories and freeze,
+// untouched. A pubkey that already belongs to a different account is refused:
+// the enclave script is derived from pubkeys[0] alone, and a second account
+// reusing that key would spend the same coins under a new account id.
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Pubkeys []string `json:"pubkeys"`
 		Sigs    []string `json:"sigs,omitempty"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxRegisterBody)
-	err := decodeBody(r, &req)
-	var tooLarge *http.MaxBytesError
+	err := decodeBodyLimit(w, r, &req, maxRegisterBody)
+	var tooLarge *httpError
 	if errors.As(err, &tooLarge) {
-		httpErr(w, http.StatusRequestEntityTooLarge, "the request body exceeds %d bytes", tooLarge.Limit)
+		httpErr(w, tooLarge.status, "%s", tooLarge.msg)
 		return
 	}
 	if err != nil || len(req.Pubkeys) == 0 {
@@ -426,20 +511,31 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	for _, pk := range req.Pubkeys {
+		if !validXOnly(pk) {
+			httpErr(w, 400, "pubkey %s is not a valid x-only public key: it is not a point on the curve", pk)
+			return
+		}
+	}
 	aid := store.AID(req.Pubkeys)
 	var exists bool
 	s.st.View(func(st *store.State) { _, exists = st.Users[aid] })
 	if !exists {
-		if err := checkNewRegistration(aid, req.Pubkeys, req.Sigs); err != nil {
+		if err := checkNewRegistration(req.Pubkeys, req.Sigs); err != nil {
 			httpErr(w, 400, "%v", err)
 			return
 		}
 	}
+	created := false
 	err = s.st.Update(func(st *store.State) error {
 		if _, exists := st.Users[aid]; exists {
 			return nil
 		}
-		return st.AddUser(&store.User{AID: aid, Pubkeys: req.Pubkeys})
+		if err := st.AddUser(&store.User{AID: aid, Pubkeys: req.Pubkeys}); err != nil {
+			return err
+		}
+		created = true
+		return nil
 	})
 	if errors.Is(err, store.KeyTakenError{}) {
 		httpErr(w, 409, "%v", err)
@@ -449,7 +545,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 500, "%v", err)
 		return
 	}
-	s.st.AppendLog("register", map[string]any{"aid": aid})
+	// Only a new account is logged: repeating a registration changes nothing,
+	// and must not let a caller grow the public log at will.
+	if created {
+		s.st.AppendLog("register", map[string]any{"aid": aid})
+	}
 	httpJSON(w, map[string]string{"aid": aid})
 }
 
@@ -531,6 +631,10 @@ func (s *Server) handleAddress(w http.ResponseWriter, r *http.Request) {
 	// There are no leaves and no control blocks to hand out, because a C_U spend
 	// carries its data in the Simplicity witness, not in a script.
 	if asset.Enforcement == "damp" {
+		if !validXOnly(user.Pubkeys[0]) {
+			httpErr(w, 409, "%s", noCovenantForKey)
+			return
+		}
 		spk, derr := dampHolderSPK(asset, user.Pubkeys[0])
 		if derr != nil {
 			httpErr(w, 500, "%v", derr)
@@ -610,6 +714,10 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	// matters: reporting the enclave balance would report 0 for a holder who has
 	// coins, which reads as "empty" rather than "wrong place to look".
 	if asset.Enforcement == "damp" {
+		if !validXOnly(user.Pubkeys[0]) {
+			httpErr(w, 409, "%s", noCovenantForKey)
+			return
+		}
 		spk, derr := dampHolderSPK(asset, user.Pubkeys[0])
 		if derr != nil {
 			httpErr(w, 500, "%v", derr)
@@ -652,7 +760,7 @@ func (s *Server) handleFreeze(w http.ResponseWriter, r *http.Request) {
 		AID    string `json:"aid"`
 		Frozen bool   `json:"frozen"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -677,7 +785,7 @@ func (s *Server) handleCategories(w http.ResponseWriter, r *http.Request) {
 		AID        string   `json:"aid"`
 		Categories []string `json:"categories"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -711,7 +819,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		Asset string      `json:"asset"`
 		Rules store.Rules `json:"rules"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -730,6 +838,11 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	s.st.AppendLog("rules", req)
 	httpJSON(w, map[string]any{"ok": true})
 }
+
+// noCovenantForKey answers a request for the covenant of an account whose key
+// is not a point on the curve. Registration refuses such a key now; an account
+// stored before it did holds nothing and can receive nothing.
+const noCovenantForKey = "this account's key is not a valid x-only public key, so it has no covenant address and can hold no network-enforced asset; register a valid key"
 
 // --- shared helpers ----------------------------------------------------------
 
@@ -773,6 +886,9 @@ type enclaveUTXO struct {
 	atoms   uint64
 	spk     string
 	blinded bool // the on-chain output is a commitment; the watch wallet unblinded it
+	// unconfirmed marks an output still in the mempool, which only the watch
+	// wallet lists. A build may spend it; a balance the rules read leaves it out.
+	unconfirmed bool
 }
 
 // unifiedUTXOs is THE read path for enclave holdings: the deduped-by-outpoint
@@ -829,7 +945,8 @@ func (s *Server) unifiedUTXOs(spks []string, assetID string) ([]enclaveUTXO, err
 			continue // stale watch-wallet entry
 		}
 		seen[key] = true
-		out = append(out, enclaveUTXO{txid: u.TxID, vout: u.Vout, atoms: sats(u.Amount), spk: u.ScriptPubKey, blinded: u.Blinded()})
+		out = append(out, enclaveUTXO{txid: u.TxID, vout: u.Vout, atoms: sats(u.Amount), spk: u.ScriptPubKey,
+			blinded: u.Blinded(), unconfirmed: u.Unconfirmed()})
 	}
 	return out, nil
 }

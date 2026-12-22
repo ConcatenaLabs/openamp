@@ -41,7 +41,7 @@ type snapshotPostRequest struct {
 // full snapshot/v1 JSON document (plus optional issuer_pubkey, above).
 func (s *Server) handleSnapshotPost(w http.ResponseWriter, r *http.Request) {
 	var req snapshotPostRequest
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}

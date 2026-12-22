@@ -154,5 +154,5 @@ func (s *Server) completeAndBroadcast(tx *elements.Tx, spent []*elements.SpentOu
 	if err := s.mempoolGate("cosign-broadcast", signed, map[string]any{"sender": sender.AID}); err != nil {
 		return "", err
 	}
-	return s.wallet.SendRawTransaction(signed)
+	return s.broadcast(signed)
 }

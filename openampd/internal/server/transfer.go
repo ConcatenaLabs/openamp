@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/ConcatenaLabs/openamp/openampd/internal/damp"
 	"github.com/ConcatenaLabs/openamp/openampd/internal/elements"
+	"github.com/ConcatenaLabs/openamp/openampd/internal/rpc"
 	"github.com/ConcatenaLabs/openamp/openampd/internal/store"
 )
 
@@ -134,51 +137,19 @@ func (s *Server) peersOf(user *store.User) map[string]bool {
 }
 
 // senderFrozen reports whether sender, or any account that spends from the
-// same active key, is frozen. The issuer exemption does not apply to a sender.
+// same active key, is frozen (senderFrozenIn).
 func (s *Server) senderFrozen(sender *store.User) bool {
-	if sender == nil {
-		return false
-	}
-	if sender.Frozen {
-		return true
-	}
 	var frozen bool
-	s.st.View(func(st *store.State) {
-		for aid := range enclavePeers(st, sender) {
-			if u := st.Users[aid]; u != nil && u.Frozen {
-				frozen = true
-			}
-		}
-	})
-	return frozen
-}
-
-// peerFrozen reports whether an account other than skipAID that spends from
-// the same active key as user is frozen. skipAID is the issuer when the
-// caller is judging a recipient, so the issuer's own freeze still does not
-// block a receipt at the issuer enclave.
-func (s *Server) peerFrozen(user *store.User, skipAID string) bool {
-	if user == nil {
-		return false
-	}
-	var frozen bool
-	s.st.View(func(st *store.State) {
-		for aid := range enclavePeers(st, user) {
-			if aid == skipAID {
-				continue
-			}
-			if u := st.Users[aid]; u != nil && u.Frozen {
-				frozen = true
-			}
-		}
-	})
+	s.st.View(func(st *store.State) { frozen = senderFrozenIn(st, sender) })
 	return frozen
 }
 
 // recipientFrozen reports whether user may not receive asset because it, or
-// another account on its key, is frozen. The issuer's own freeze does not count.
+// another account on its key, is frozen (recipientFrozenIn).
 func (s *Server) recipientFrozen(user *store.User, asset *store.Asset) bool {
-	return (user.Frozen && user.AID != asset.IssuerAID) || s.peerFrozen(user, asset.IssuerAID)
+	var frozen bool
+	s.st.View(func(st *store.State) { frozen = recipientFrozenIn(st, user, asset) })
+	return frozen
 }
 
 // pledgedAcross totals the open pledges of every account in peers.
@@ -209,7 +180,9 @@ func peerBalance(balances map[string]uint64, peers map[string]bool, senderAID st
 
 // checkTransfer re-derives every claim from the transaction itself and the
 // chain; it never trusts request metadata. It enforces containment (Rule 1
-// included) and the asset's policy rules.
+// included) and the asset's policy rules, and records nothing: the question a
+// dry run asks. An approval that is signed goes through approve, which records
+// the movement in the store update that judged it.
 func (s *Server) checkTransfer(tx *elements.Tx, asset *store.Asset, sender *store.User, atomsOut map[string]uint64) error {
 	return s.checkTransferAdmitting(tx, asset, sender, atomsOut, nil)
 }
@@ -221,306 +194,16 @@ func (s *Server) checkTransfer(tx *elements.Tx, asset *store.Asset, sender *stor
 // holder's enclave is.
 func (s *Server) checkTransferAdmitting(tx *elements.Tx, asset *store.Asset, sender *store.User, atomsOut map[string]uint64,
 	admitted map[string]*store.User) error {
-	return s.checkTransferExcept(tx, asset, sender, atomsOut, admitted, "")
+	_, _, err := s.decide(&movement{asset: asset, sender: sender, tx: tx, admitted: admitted, atomsOut: atomsOut}, nil)
+	return err
 }
 
-// checkTransferExcept is checkTransferAdmitting for a re-claim of the HTLC
-// reclaim (its script, hex): that HTLC's earlier claim record is the same
-// movement, so it is not counted again (see checkRulesExcept).
-func (s *Server) checkTransferExcept(tx *elements.Tx, asset *store.Asset, sender *store.User, atomsOut map[string]uint64,
-	admitted map[string]*store.User, reclaim string) error {
-	if s.senderFrozen(sender) {
-		return refuseCode("sender_frozen", "sender frozen")
-	}
-	assetCommit := hex.EncodeToString(explicitAssetCommit(asset.ID))
-
-	// Snapshot registry data. An enclave shared by several accounts resolves to
-	// the canonical one.
-	spkToUser := map[string]*store.User{}
-	var height int64
-	s.st.View(func(st *store.State) {
-		height = st.Height
-		for _, aid := range groupEnclaves(st).accounts() {
-			cp := *st.Users[aid]
-			tree, err := s.treeFor(&cp, asset)
-			if err == nil {
-				spkToUser[hex.EncodeToString(tree.ScriptPubKey())] = &cp
-			}
-		}
-	})
-	for spk, u := range admitted {
-		spkToUser[spk] = u
-	}
-
-	senderPeers := s.peersOf(sender)
-	recipients := map[string]uint64{} // aid -> atoms received
-	var burned uint64                 // atoms destroyed, which also leave the sender
-	for i, out := range tx.Out {
-		if len(out.Asset) != 33 || out.Asset[0] != 1 {
-			return refuse("output %d: confidential or malformed asset in a restricted transfer", i)
-		}
-		if len(out.Value) != 9 || out.Value[0] != 1 {
-			return refuse("output %d: confidential value in a restricted transfer", i)
-		}
-		if hex.EncodeToString(out.Asset) != assetCommit {
-			continue
-		}
-		if len(out.ScriptPubKey) == 0 {
-			return refuse("restricted asset in a fee output")
-		}
-		if len(out.ScriptPubKey) == 1 && out.ScriptPubKey[0] == 0x6a {
-			if !asset.BurnAllowed {
-				return refuse("burns are not permitted for this asset")
-			}
-			amt, _ := elements.ExplicitValueAmount(out.Value)
-			burned += amt
-			continue
-		}
-		u, ok := spkToUser[hex.EncodeToString(out.ScriptPubKey)]
-		if !ok {
-			return refuse("restricted asset to an out-of-enclave destination")
-		}
-		amt, _ := elements.ExplicitValueAmount(out.Value)
-		if !senderPeers[u.AID] {
-			recipients[u.AID] += amt
-			atomsOut[u.AID] += amt
-		}
-		if s.recipientFrozen(u, asset) {
-			return refuseCode("frozen", "recipient %s frozen", u.AID)
-		}
-	}
-	return s.checkRulesExcept(asset, sender, recipients, burned, height, reclaim)
-}
-
-// checkRules is the asset's policy over one movement (checkTransferAdmitting).
-// recipients is what each other holder receives, burned what is destroyed,
-// height the chain's height the rules are judged at. Everything a holder holds
-// counts (holderBalances). Accounts on one key are one holder: a recipient is
-// judged as its enclave's canonical account, with the categories of every
-// account on that key, and an account on the sender's key receives nothing.
+// checkRules is the asset's policy over one movement that has no transaction
+// yet (judge). recipients is what each other holder receives, burned what is
+// destroyed, height the chain's height the rules are judged at.
 func (s *Server) checkRules(asset *store.Asset, sender *store.User, recipients map[string]uint64, burned uint64, height int64) error {
-	return s.checkRulesExcept(asset, sender, recipients, burned, height, "")
-}
-
-// checkRulesExcept is checkRules for a re-claim of the HTLC whose script is
-// reclaim (hex, or "" for none). A re-claim replaces that HTLC's earlier
-// claim record, which may never be mined, so velocity does not count it.
-func (s *Server) checkRulesExcept(asset *store.Asset, sender *store.User, recipients map[string]uint64, burned uint64, height int64, reclaim string) error {
-	// Accounts that spend from the sender's active key share one enclave, so
-	// the pledge, the velocity window and the vest are judged across all of
-	// them. With a single account the set is that account alone.
-	peers := s.peersOf(sender)
-	senderAID := ""
-	if sender != nil {
-		senderAID = sender.AID
-	}
-	var groups enclaveGroups
-	categories := map[string][]string{} // recipient -> its enclave's categories
-	received := map[string]uint64{}
-	s.st.View(func(st *store.State) {
-		groups = groupEnclaves(st)
-		for aid, amt := range recipients {
-			if !peers[aid] {
-				received[groups.of(aid)] += amt
-			}
-		}
-		for aid := range received {
-			categories[aid] = groups.categories(st, aid)
-		}
-	})
-	recipients = received
-	recipientAIDs := slices.Sorted(maps.Keys(recipients))
-	issuerAID := groups.of(asset.IssuerAID)
-	// Pledged collateral (Pignus Tier C). A restricted asset cannot be locked
-	// in a lending covenant -- it may only sit at an enclave output this server
-	// co-signs for -- so the collateral does not move at all and this check is
-	// what holds it: a holder may spend anything ABOVE their open pledges and
-	// nothing below. See internal/store/pledge.go for why that is the honest
-	// construction and what it costs the lender. Pledges on every account that
-	// spends from this key add.
-	var pledged uint64
-	s.st.View(func(st *store.State) {
-		pledged = pledgedAcross(st, asset.ID, peers)
-	})
-	if pledged > 0 {
-		var leaving uint64 = burned
-		for _, amt := range recipients {
-			leaving += amt
-		}
-		if leaving > 0 {
-			balances, err := s.holderBalances(asset)
-			if err != nil {
-				return fmt.Errorf("pledge check needs a holder scan: %w", err)
-			}
-			have := peerBalance(balances, peers, senderAID)
-			if have < leaving || have-leaving < pledged {
-				return refuseCode("pledged",
-					"%d atoms are pledged as loan collateral; this transfer "+
-						"would leave %s holding %d. Repay or settle the loan "+
-						"first, or ask the issuer to release the pledge",
-					pledged, sender.AID, saturatingSub(have, leaving))
-			}
-		}
-	}
-
-	rules := asset.Rules
-	// Sender scoping (OA-3): a primary sender (per-offering escrow / entity
-	// treasury) is exempt from the lock-in and the Reg S category-deny windows,
-	// so it can deliver to investors during a lockup. Every other rule still
-	// applies to it.
-	senderIsPrimary := false
-	for _, a := range rules.PrimaryAIDs {
-		if a == sender.AID {
-			senderIsPrimary = true
-			break
-		}
-	}
-
-	// Category gating (issuer exempt as conversion/redemption counterparty).
-	if len(rules.AllowedCategories) > 0 {
-		for _, aid := range recipientAIDs {
-			if aid == issuerAID {
-				continue
-			}
-			if !slices.ContainsFunc(categories[aid], func(c string) bool {
-				return slices.Contains(rules.AllowedCategories, c)
-			}) {
-				return refuseCode("category", "recipient %s lacks a permitted category", aid)
-			}
-		}
-	}
-
-	// Reg S category-deny windows (OA-3): only bind non-primary senders.
-	if !senderIsPrimary && len(rules.CategoryDenies) > 0 {
-		for _, aid := range recipientAIDs {
-			if aid == issuerAID {
-				continue
-			}
-			for _, d := range rules.CategoryDenies {
-				if height >= d.UntilHeight {
-					continue
-				}
-				for _, c := range categories[aid] {
-					if strings.HasPrefix(c, d.Prefix) {
-						return refuseCode("category_denied", "recipient %s holds category %s denied until height %d (current %d)",
-							aid, c, d.UntilHeight, height)
-					}
-				}
-			}
-		}
-	}
-
-	// Lock-in period: only binds non-primary senders (OA-3 scoping).
-	if !senderIsPrimary && rules.LockinUntilHeight > 0 && height < rules.LockinUntilHeight {
-		onlyIssuer := true
-		for aid := range recipients {
-			if aid != issuerAID {
-				onlyIssuer = false
-			}
-		}
-		if !(onlyIssuer && rules.ConvertDuringLockin) {
-			return refuseCode("lockin", "asset is locked in until height %d (current %d)", rules.LockinUntilHeight, height)
-		}
-	}
-
-	var sent uint64
-	for _, a := range recipients {
-		sent += a
-	}
-
-	// Velocity.
-	if rules.VelocityMaxAtoms > 0 && rules.VelocityWindowBlocks > 0 {
-		var window uint64
-		now := s.now().Unix()
-		s.st.View(func(st *store.State) {
-			for _, rec := range st.Transfers {
-				if rec.Asset != asset.ID || !peers[rec.SenderAID] {
-					continue
-				}
-				// A re-claim replaces the same HTLC's unmined claim; a mined
-				// claim always counts.
-				if reclaim != "" && rec.Kind == "htlc-claim" && rec.ID == reclaim && rec.Height < 0 {
-					continue
-				}
-				if velocityCounts(rec, height, rules.VelocityWindowBlocks, now) {
-					window += rec.Atoms
-				}
-			}
-		})
-		if window+sent > rules.VelocityMaxAtoms {
-			return refuseCode("velocity", "velocity limit: %d atoms in window plus %d exceeds %d",
-				window, sent, rules.VelocityMaxAtoms)
-		}
-	}
-
-	// Holder cap, per-category caps and vesting need chain balances.
-	if rules.HolderCap > 0 || len(rules.Vesting) > 0 || len(rules.HolderCapsByCategory) > 0 {
-		balances, err := s.holderBalances(asset)
-		if err != nil {
-			return fmt.Errorf("holder scan: %w", err)
-		}
-		if rules.HolderCap > 0 {
-			holders := map[string]bool{}
-			for aid, atoms := range balances {
-				if atoms > 0 {
-					holders[aid] = true
-				}
-			}
-			for aid, got := range recipients {
-				if got > 0 {
-					holders[aid] = true
-				}
-			}
-			// The sender may be exiting entirely; keep the check conservative
-			// (sender still counted) — a cap breach on exit is never created.
-			if len(holders) > rules.HolderCap {
-				return refuseCode("holder_cap", "holder cap %d would be exceeded (%d holders)", rules.HolderCap, len(holders))
-			}
-		}
-		// Per-category holder caps (OA-3): each holder's categories come from the
-		// registry; a distinct nonzero holder (existing or incoming) carrying the
-		// exact category token counts once against that category's cap.
-		if len(rules.HolderCapsByCategory) > 0 {
-			s.st.View(func(st *store.State) {
-				for aid := range balances {
-					categories[aid] = groups.categories(st, aid)
-				}
-			})
-			for _, cat := range slices.Sorted(maps.Keys(rules.HolderCapsByCategory)) {
-				limit := rules.HolderCapsByCategory[cat]
-				if limit <= 0 {
-					continue
-				}
-				holders := map[string]bool{}
-				for aid, atoms := range balances {
-					if atoms > 0 && slices.Contains(categories[aid], cat) {
-						holders[aid] = true
-					}
-				}
-				for aid, got := range recipients {
-					if got > 0 && slices.Contains(categories[aid], cat) {
-						holders[aid] = true
-					}
-				}
-				if len(holders) > limit {
-					return refuseCode("holder_cap", "holder cap for category %s: %d holders would exceed %d", cat, len(holders), limit)
-				}
-			}
-		}
-		// Each vest that names any account on this key is checked against the
-		// shared balance, so the strictest lock binds and two records of one
-		// lock do not add.
-		shared := peerBalance(balances, peers, senderAID)
-		for _, v := range rules.Vesting {
-			if !peers[v.AID] || v.UntilHeight <= height {
-				continue
-			}
-			if shared < sent+v.Atoms {
-				return refuseCode("vesting", "vesting: %d atoms locked until height %d", v.Atoms, v.UntilHeight)
-			}
-		}
-	}
-	return nil
+	_, _, err := s.decide(&movement{asset: asset, sender: sender, recipients: recipients, burned: burned, height: height}, nil)
+	return err
 }
 
 func explicitAssetCommit(displayID string) []byte {
@@ -552,7 +235,24 @@ func explicitAssetCommit(displayID string) []byte {
 // later registration does not renumber the holder. An enclave that several
 // registered accounts spend from is one holder, reported under its canonical
 // account (groupEnclaves).
+//
+// A registered key that is no point on the curve is passed over for a
+// network-enforced asset: no covenant can be derived for it, so it holds
+// nothing, and one such account must not take the whole read down.
 func (s *Server) holderBalances(asset *store.Asset) (map[string]uint64, error) {
+	view, err := s.holderView(asset)
+	if err != nil {
+		return nil, err
+	}
+	return view.balances, nil
+}
+
+// holderView is holderBalances with the ids of the transactions the coins came
+// from. Only confirmed coins count: an output still in the mempool is the
+// change or the receipt of a movement in flight, which the rules account for
+// from its record (policy.go), and counting it here as well would count the
+// same atoms twice.
+func (s *Server) holderView(asset *store.Asset) (*holderView, error) {
 	spkToAID := map[string]string{}
 	var spks []string
 	var scanErr error
@@ -587,6 +287,9 @@ func (s *Server) holderBalances(asset *store.Asset) (map[string]uint64, error) {
 			// an enclave tree. Ownership reporting and supply therefore keep working
 			// for a network-enforced asset, even though nothing about it is co-signed.
 			if asset.Enforcement == "damp" {
+				if !validXOnly(u.Pubkeys[0]) {
+					continue
+				}
 				raw, err := dampHolderSPK(asset, u.Pubkeys[0])
 				if err != nil {
 					scanErr = err
@@ -627,9 +330,9 @@ func (s *Server) holderBalances(asset *store.Asset) (map[string]uint64, error) {
 	if scanErr != nil {
 		return nil, scanErr
 	}
-	balances := map[string]uint64{}
+	view := &holderView{balances: map[string]uint64{}, mined: map[string]bool{}}
 	if len(spks) == 0 {
-		return balances, nil
+		return view, nil
 	}
 	// Unified view for EVERY asset: any enclave may hold a mix of explicit and
 	// blinded coins (confidentiality is per transfer), so the balance is the
@@ -641,9 +344,13 @@ func (s *Server) holderBalances(asset *store.Asset) (map[string]uint64, error) {
 		return nil, err
 	}
 	for _, u := range utxos {
-		balances[spkToAID[u.spk]] += u.atoms
+		if u.unconfirmed {
+			continue
+		}
+		view.balances[spkToAID[u.spk]] += u.atoms
+		view.mined[u.txid] = true
 	}
-	return balances, nil
+	return view, nil
 }
 
 // spentOutputs resolves every input's prevout from the node (mempool included).
@@ -819,12 +526,18 @@ func (s *Server) handleTransferBuild(w http.ResponseWriter, r *http.Request) {
 			ToAddress   string `json:"to_address"`
 		} `json:"payment,omitempty"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
 	if req.FeeMode != "convert" && req.FeeMode != "sponsor" {
 		httpErr(w, 400, "fee_mode must be convert or sponsor (self-paid transactions use POST /v1/cosign)")
+		return
+	}
+	// A transfer of nothing moves no asset: all it does is spend this server's
+	// fee coin.
+	if req.Atoms == 0 {
+		httpErr(w, 400, "atoms must be greater than zero")
 		return
 	}
 	senderTree, sender, asset, err := s.enclaveFor(req.SenderAID, req.Asset)
@@ -834,6 +547,14 @@ func (s *Server) handleTransferBuild(w http.ResponseWriter, r *http.Request) {
 	}
 	if refuseDampCosign(w, asset) {
 		return
+	}
+	// A sender whose sponsored fees are spent is told so here, before a scan,
+	// an address and a fee coin are committed to a build it could not complete.
+	if req.FeeMode == "sponsor" {
+		if refusal := s.sponsoredFeeRoom(sender); refusal != nil {
+			tooMany(w, refusal.retry, "%s", refusal.msg)
+			return
+		}
 	}
 	recipTree, recipUser, _, err := s.enclaveFor(req.RecipientAID, req.Asset)
 	if err != nil {
@@ -873,6 +594,10 @@ func (s *Server) handleTransferBuild(w http.ResponseWriter, r *http.Request) {
 	utxos, err := s.enclaveUTXOs(senderTree, asset.ID)
 	if err != nil {
 		httpErr(w, 502, "scan: %v", err)
+		return
+	}
+	if req.Atoms > math.MaxUint64-convertAtoms {
+		httpErr(w, 400, "atoms is out of range")
 		return
 	}
 	need := req.Atoms + convertAtoms
@@ -1122,18 +847,7 @@ func (s *Server) handleTransferBuild(w http.ResponseWriter, r *http.Request) {
 		enclave: enclaveIdx, sighashes: sighashes, paymentInputs: paymentIdx,
 		userPub: elements.MustHex32(sender.Pubkeys[0]), created: time.Now(), feeMode: req.FeeMode,
 	}
-	s.mu.Lock()
-	for k, p := range s.pending { // GC the in-memory fast-path cache
-		if time.Since(p.created) > pendingTTL {
-			delete(s.pending, k)
-		}
-	}
-	s.pending[id] = pt
-	s.mu.Unlock()
-	// Persist the build so the caller's signatures can complete it after a
-	// restart (the multi-party OA-4 case); the store is the durable authority.
-	s.st.GCPendingTransfers(pendingTTL)
-	if err := s.st.PutPendingTransfer(pendingRecord(id, pt)); err != nil {
+	if err := s.keepPending(id, pt); err != nil {
 		httpErr(w, 500, "persist pending: %v", err)
 		return
 	}
@@ -1148,6 +862,35 @@ func (s *Server) handleTransferBuild(w http.ResponseWriter, r *http.Request) {
 		resp["payment_inputs"] = paymentIdx
 	}
 	httpJSON(w, resp)
+}
+
+// keepPending holds a build until its signatures come. It is persisted so the
+// caller's signatures can complete it after a restart (the multi-party OA-4
+// case); the store is the durable authority and the map a fast path beside it.
+//
+// Anyone may ask for a build, so the builds that wait are bounded: the expired
+// go, and past the limit the oldest goes for each new one (Limits). The map
+// drops what the store dropped, so the two stay the same size.
+func (s *Server) keepPending(id string, pt *pendingTransfer) error {
+	limit := s.gates().limits.PendingTransfers
+	// The map follows the store under one lock, or a build dropped by one
+	// request could be put back by the request that made it.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dropped, err := s.st.PutPendingTransferBounded(pendingRecord(id, pt), pendingTTL, limit)
+	for k, p := range s.pending {
+		if time.Since(p.created) > pendingTTL {
+			delete(s.pending, k)
+		}
+	}
+	for _, k := range dropped {
+		delete(s.pending, k)
+	}
+	if err != nil {
+		return err
+	}
+	s.pending[id] = pt
+	return nil
 }
 
 // pendingRecord serialises an in-memory build into its persisted form.
@@ -1245,7 +988,7 @@ func (s *Server) handleTransferComplete(w http.ResponseWriter, r *http.Request) 
 		// transfer (the M5 flow).
 		PaymentTx string `json:"payment_tx,omitempty"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -1326,22 +1069,25 @@ func (s *Server) handleTransferComplete(w http.ResponseWriter, r *http.Request) 
 			httpErr(w, 403, "%v", pr)
 			return
 		}
+		if refusal, isRate := err.(*rateRefusal); isRate {
+			tooMany(w, refusal.retry, "%s", refusal.msg)
+			return
+		}
 		httpErr(w, 502, "%v", err)
 		return
 	}
 	httpJSON(w, map[string]string{"txid": txid})
 }
 
+// cosignAndBroadcast judges a hosted build, co-signs it and broadcasts it. The
+// approval is recorded before anything is signed, so a request judged at the
+// same time sees it, and taken back if no signature leaves this server.
 func (s *Server) cosignAndBroadcast(p *pendingTransfer, sender *store.User, userSigs map[int][]byte) (string, error) {
-	atomsOut := map[string]uint64{}
 	// Policy runs on the pre-blind (explicit) tx, which has readable amounts,
 	// assets and destinations; for a transparent asset it is the same tx.
 	policyTx := p.explicitTx
 	if policyTx == nil {
 		policyTx = p.tx
-	}
-	if err := s.checkTransfer(policyTx, p.asset, sender, atomsOut); err != nil {
-		return "", err
 	}
 	senderTree, err := s.treeFor(sender, p.asset)
 	if err != nil {
@@ -1363,12 +1109,39 @@ func (s *Server) cosignAndBroadcast(p *pendingTransfer, sender *store.User, user
 	}
 	p.tx.NormalizeWitness()
 	buildTxid := p.tx.TxID()
+
+	// A sponsored fee is this server's money: it is counted against the
+	// sender and the server-wide budget before it is spent. A burn is built by
+	// the issuer, who answers for its fee.
+	refund := func() {}
+	if p.feeMode == "sponsor" && p.burnAtoms == 0 {
+		if refund, err = s.takeSponsoredFee(sender); err != nil {
+			return "", err
+		}
+	}
+	unlock := s.lockAsset(p.asset.ID)
+	defer unlock()
+	atomsOut := map[string]uint64{}
+	_, held, err := s.approve(
+		&movement{asset: p.asset, sender: sender, tx: policyTx, txid: buildTxid, atomsOut: atomsOut},
+		&commitment{rec: store.TransferRecord{Txid: buildTxid, Inputs: txInputs(p.tx)}, atoms: p.burnAtoms})
+	if err != nil {
+		refund()
+		return "", err
+	}
+	// Until the transaction is handed to the node nothing this server signed
+	// has left it, so a failure takes the approval and the fee back.
+	fail := func(err error) (string, error) {
+		s.release(held)
+		refund()
+		return "", err
+	}
 	for i, idx := range p.enclave {
 		policySig, err := s.signer.SignPolicy(p.asset.ID, p.sighashes[i], PolicyContext{
 			Action: action, AID: sender.AID, TxID: buildTxid, InputIndex: idx,
 		})
 		if err != nil {
-			return "", err
+			return fail(err)
 		}
 		p.tx.InWit[idx].ScriptWitness = [][]byte{policySig, userSigs[idx], leaf, control}
 	}
@@ -1385,19 +1158,25 @@ func (s *Server) cosignAndBroadcast(p *pendingTransfer, sender *store.User, user
 	// refused here and is not broadcast.
 	signedHex, err := s.signSponsoredFee(p.tx, feeInputSet(p))
 	if err != nil {
-		return "", err
+		return fail(err)
 	}
 	// Safety gate (W-1): a hosted transfer or burn the node would reject is
 	// refused before broadcast (the caller surfaces this as 502).
 	if err := s.mempoolGate(action, signedHex, map[string]any{
 		"sender": sender.AID, "asset": p.asset.ID,
 	}); err != nil {
-		return "", err
+		return fail(err)
 	}
-	txid, err := s.wallet.SendRawTransaction(signedHex)
+	txid, err := s.broadcast(signedHex)
 	if err != nil {
-		return "", err
+		if broadcastUnanswered(err) {
+			// The transaction may be in the node's mempool, so the approval
+			// stands until the chain settles it either way.
+			return "", err
+		}
+		return fail(err)
 	}
+	s.settle(held, txid)
 	var sent uint64
 	for _, a := range atomsOut {
 		sent += a
@@ -1406,17 +1185,32 @@ func (s *Server) cosignAndBroadcast(p *pendingTransfer, sender *store.User, user
 	if p.burnAtoms > 0 {
 		moved = p.burnAtoms
 	}
-	s.st.Update(func(st *store.State) error {
-		st.Transfers = append(st.Transfers, store.TransferRecord{
-			Txid: txid, Asset: p.asset.ID, SenderAID: sender.AID, Atoms: moved, Height: -1,
-			Inputs: txInputs(p.tx),
-		})
-		return nil
-	})
 	s.st.AppendLog(action, map[string]any{
 		"txid": txid, "asset": p.asset.ID, "sender": sender.AID, "atoms": moved, "fee_mode": p.feeMode,
 	})
 	return txid, nil
+}
+
+// broadcast hands a signed transaction to the node. The node's own refusal
+// means it did not take the transaction. A failure without an answer (a
+// timeout, a dropped connection) leaves that unknown, and comes back marked so
+// that the caller keeps the approval's record (broadcastUnanswered).
+func (s *Server) broadcast(signedHex string) (string, error) {
+	txid, err := s.wallet.SendRawTransaction(signedHex)
+	if err != nil && !rpc.IsRPCError(err, "") {
+		return "", &unansweredBroadcast{err}
+	}
+	return txid, err
+}
+
+type unansweredBroadcast struct{ err error }
+
+func (e *unansweredBroadcast) Error() string { return e.err.Error() }
+func (e *unansweredBroadcast) Unwrap() error { return e.err }
+
+func broadcastUnanswered(err error) bool {
+	var u *unansweredBroadcast
+	return errors.As(err, &u)
 }
 
 // feeInputSet is every input that is not an enclave input and not a payment
@@ -1614,7 +1408,7 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 		// hands out the policy signature with no expiry and no broadcast.
 		SenderSig string `json:"sender_sig,omitempty"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -1782,25 +1576,41 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 		return
 	}
 	atomsOut := map[string]uint64{}
-	if err := s.checkTransferAdmitting(tx, asset, sender, atomsOut, admitted); err != nil {
+	cosignTxid := tx.TxID()
+	move := &movement{asset: asset, sender: sender, tx: tx, admitted: admitted, txid: cosignTxid, atomsOut: atomsOut}
+	refused := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 			logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
 			httpErr(w, 403, "%v", pr)
 			return
 		}
 		httpErr(w, 502, "%v", err)
-		return
-	}
-	var sentAtoms uint64
-	for _, a := range atomsOut {
-		sentAtoms += a
 	}
 	if dry {
+		if _, _, err := s.decide(move, nil); err != nil {
+			refused(err)
+			return
+		}
+		var sentAtoms uint64
+		for _, a := range atomsOut {
+			sentAtoms += a
+		}
 		httpJSON(w, map[string]any{"ok": true, "atoms": sentAtoms})
+		return
+	}
+	// The approval is recorded in the store update that judges it, before
+	// anything is signed, and the asset's decisions run one at a time until
+	// this one's signature is out or its record is taken back.
+	unlock := s.lockAsset(asset.ID)
+	defer unlock()
+	_, held, err := s.approve(move, &commitment{rec: store.TransferRecord{Txid: cosignTxid, Inputs: txInputs(tx)}})
+	if err != nil {
+		refused(err)
 		return
 	}
 	if req.Broadcast {
 		if err := s.checkExpiry(tx, sender, req.ExpiresAt, req.ExpirySig); err != nil {
+			s.release(held)
 			if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 				logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
 				httpErr(w, 403, "%v", pr)
@@ -1825,10 +1635,10 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	for _, a := range atomsOut {
 		sent += a
 	}
-	cosignTxid := tx.TxID()
 	for _, idx := range req.Inputs {
 		sh, err := elements.TaprootSighash(tx, spent, elements.SighashDefault, s.genesis, idx, leaf)
 		if err != nil {
+			s.release(held)
 			httpErr(w, 500, "sighash: %v", err)
 			return
 		}
@@ -1836,6 +1646,7 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 			Action: "transfer", AID: sender.AID, TxID: cosignTxid, InputIndex: idx,
 		})
 		if err != nil {
+			s.release(held)
 			httpErr(w, 500, "%v", err)
 			return
 		}
@@ -1849,18 +1660,18 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	if req.Broadcast {
 		txid, err := s.completeAndBroadcast(tx, spent, sender, policySigs, req.UserSigs, leaf, control)
 		if err != nil {
+			// The policy signature goes to the caller only inside a broadcast
+			// transaction. Unless the node may have taken it without
+			// answering, nothing left this server and the approval is undone.
+			if !broadcastUnanswered(err) {
+				s.release(held)
+			}
 			httpErr(w, 409, "%v", err)
 			return
 		}
 		rawTxid = txid
 	}
-	s.st.Update(func(st *store.State) error {
-		st.Transfers = append(st.Transfers, store.TransferRecord{
-			Txid: rawTxid, Asset: asset.ID, SenderAID: sender.AID, Atoms: sent, Height: -1,
-			Inputs: txInputs(tx),
-		})
-		return nil
-	})
+	s.settle(held, rawTxid)
 	s.st.AppendLog("cosign", map[string]any{"txid": rawTxid, "sender": sender.AID, "asset": asset.ID, "atoms": sent})
 	if len(htlcs) > 0 {
 		if err := s.st.Update(func(st *store.State) error {

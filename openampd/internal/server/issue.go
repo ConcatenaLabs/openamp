@@ -46,7 +46,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	// integer-only (precision 0) restricted asset would have it silently
 	// rewritten to 8, making such assets unissuable (the same trap Core fixed).
 	req := issueRequest{Precision: precisionUnset}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -498,7 +498,7 @@ func (s *Server) handleClawback(w http.ResponseWriter, r *http.Request) {
 		HolderAID string `json:"holder_aid"`
 		Reason    string `json:"reason"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -746,7 +746,7 @@ func (s *Server) handleClawbackComplete(w http.ResponseWriter, r *http.Request) 
 		// distinct from the tagged challenge/document signers.
 		Sigs map[string]string `json:"sigs"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}
@@ -848,7 +848,7 @@ func (s *Server) handleClawbackComplete(w http.ResponseWriter, r *http.Request) 
 	// the same closed state a one-call seizure does. Only after broadcast: a
 	// sweep that never reached the network must leave the collateral locked.
 	if pc.PledgeID != "" {
-		if err := s.markPledgeSeized(pc.PledgeID, txid, pc.Reason); err != nil {
+		if err := s.markPledgeSeized(pc.PledgeID, txid, pc.Reason, txInputs(tx)); err != nil {
 			httpErr(w, 500, "%v", err)
 			return
 		}

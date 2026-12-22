@@ -26,7 +26,7 @@ func callRegisterSigned(t *testing.T, s *Server, pubkeys, sigs []string) (int, s
 // the private keys oa3Xonly remembered.
 func registerSigs(t *testing.T, pubkeys ...string) []string {
 	t.Helper()
-	digest, err := RegisterDigest(store.AID(pubkeys))
+	digest, err := RegisterDigest(pubkeys)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestRegister_UnprovenKeyCannotLockOutItsOwner(t *testing.T) {
 	}
 	upper := strings.ToUpper(v)
 	xSig := func(pubkeys ...string) string {
-		digest, err := RegisterDigest(store.AID(pubkeys))
+		digest, err := RegisterDigest(pubkeys)
 		if err != nil {
 			t.Fatal(err)
 		}

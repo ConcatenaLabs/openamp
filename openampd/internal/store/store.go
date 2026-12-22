@@ -255,6 +255,35 @@ type TransferRecord struct {
 	// is kept until no fork can undo that block: a fork at or below it makes
 	// the record pending again.
 	Released int64 `json:"released,omitempty"`
+	// Out is everything the movement takes out of the sender's enclave: what
+	// other holders receive and what is burned. Until the record confirms, the
+	// chain still shows those atoms at the sender, so every rule that reads the
+	// sender's balance takes Out off it first. Absent on records written
+	// before it was kept, which fall back to Atoms.
+	Out uint64 `json:"out,omitempty"`
+	// Recipients is what each other holder receives, by account id. Until the
+	// record confirms they hold nothing on the chain, and a holder cap counts
+	// them all the same.
+	Recipients map[string]uint64 `json:"recipients,omitempty"`
+}
+
+// Pending reports whether the record's movement is approved and not yet on
+// the chain: unconfirmed, and not made impossible by another spend. A record
+// that kept its inputs stays pending until one of them is spent elsewhere,
+// since a signature never expires; one written without them stops at Expires.
+func (r *TransferRecord) Pending(now int64) bool {
+	if r.Released > 0 || r.Height >= 0 {
+		return false
+	}
+	if len(r.Inputs) > 0 {
+		return true
+	}
+	return r.Expires == 0 || now < r.Expires
+}
+
+// Outflow is what the record takes out of its sender's enclave.
+func (r *TransferRecord) Outflow() uint64 {
+	return max(r.Out, r.Atoms)
 }
 
 // HTLC is a swap HTLC of a restricted asset: its seller's coin, waiting
@@ -834,14 +863,56 @@ func (s *Store) ReservePendingReissue(requestID string, p PendingReissue) error 
 
 // PutPendingTransfer persists a build awaiting the caller's signatures.
 func (s *Store) PutPendingTransfer(pt *PendingTransfer) error {
-	return s.Update(func(st *State) error {
+	_, err := s.PutPendingTransferBounded(pt, 0, 0)
+	return err
+}
+
+// PutPendingTransferBounded persists a build and keeps the set of waiting
+// builds bounded, in one update: builds older than ttl are dropped first, then
+// the oldest ones until the new build fits in limit. It returns the ids it
+// dropped. A ttl or a limit of zero or less does not apply.
+//
+// Anyone may ask for a build, so without a bound the state document grows with
+// every request and each later write of it costs more. The oldest go first
+// because a build is normally signed within moments of being made: under a
+// flood the builds being signed now survive and the abandoned ones do not.
+func (s *Store) PutPendingTransferBounded(pt *PendingTransfer, ttl time.Duration, limit int) ([]string, error) {
+	var dropped []string
+	err := s.Update(func(st *State) error {
 		if st.PendingTransfers == nil {
 			st.PendingTransfers = map[string]*PendingTransfer{}
+		}
+		delete(st.PendingTransfers, pt.ID)
+		if ttl > 0 {
+			for id, p := range st.PendingTransfers {
+				if time.Since(p.Created) > ttl {
+					delete(st.PendingTransfers, id)
+					dropped = append(dropped, id)
+				}
+			}
+		}
+		if limit > 0 && len(st.PendingTransfers) >= limit {
+			ids := make([]string, 0, len(st.PendingTransfers))
+			for id := range st.PendingTransfers {
+				ids = append(ids, id)
+			}
+			sort.Slice(ids, func(i, j int) bool {
+				a, b := st.PendingTransfers[ids[i]], st.PendingTransfers[ids[j]]
+				if !a.Created.Equal(b.Created) {
+					return a.Created.Before(b.Created)
+				}
+				return ids[i] < ids[j]
+			})
+			for _, id := range ids[:len(ids)-limit+1] {
+				delete(st.PendingTransfers, id)
+				dropped = append(dropped, id)
+			}
 		}
 		cp := *pt
 		st.PendingTransfers[pt.ID] = &cp
 		return nil
 	})
+	return dropped, err
 }
 
 // GetPendingTransfer returns a copy of the pending transfer, if present.

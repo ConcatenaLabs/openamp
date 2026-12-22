@@ -62,7 +62,7 @@ func (s *Server) handleReissue(w http.ResponseWriter, r *http.Request) {
 		// minted output would hide nothing. The holder blinds a later transfer.
 		Confidential bool `json:"confidential"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}

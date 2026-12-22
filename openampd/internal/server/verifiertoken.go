@@ -108,7 +108,7 @@ func (s *Server) handleVerifierTokenMove(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		Asset string `json:"asset"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}

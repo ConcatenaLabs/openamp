@@ -285,11 +285,7 @@ func (s *Server) htlcClaim(tx *elements.Tx, spent []*elements.SpentOutput, asset
 // judged without the earlier one's velocity record, and replaces it rather
 // than adding a second. The record stops counting at T_seq unless mined.
 func (s *Server) handleHTLCClaim(w http.ResponseWriter, tx *elements.Tx, spent []*elements.SpentOutput, asset *store.Asset, sender *store.User, ins []htlcInput, dry bool) {
-	rec, tree, idx, err := s.htlcClaim(tx, spent, asset, sender, ins)
-	if err == nil {
-		err = s.checkTransferExcept(tx, asset, sender, map[string]uint64{}, nil, outpointString(tx.In[idx].Prevout))
-	}
-	if err != nil {
+	refused := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 			if !dry {
 				logRefusal("htlc-claim", s.st, map[string]any{"seller": sender.AID, "asset": asset.ID, "reason": pr.Reason})
@@ -298,43 +294,47 @@ func (s *Server) handleHTLCClaim(w http.ResponseWriter, tx *elements.Tx, spent [
 			return
 		}
 		httpErr(w, 502, "%v", err)
+	}
+	rec, tree, idx, err := s.htlcClaim(tx, spent, asset, sender, ins)
+	if err != nil {
+		refused(err)
 		return
 	}
+	txid := tx.TxID()
+	outpoint := outpointString(tx.In[idx].Prevout)
+	move := &movement{asset: asset, sender: sender, tx: tx, txid: txid, reclaim: outpoint}
 	if dry {
+		if _, _, err := s.decide(move, nil); err != nil {
+			refused(err)
+			return
+		}
 		httpJSON(w, map[string]any{"ok": true, "atoms": rec.Value, "cutoff": time.Unix(int64(rec.TSeq), 0).Add(-claimCutoff).Unix()})
 		return
 	}
 	leaf := tree.Leaves["claim"].Script
 	control, _ := tree.ControlBlock("claim")
-	txid := tx.TxID()
 	sh, err := elements.TaprootSighash(tx, spent, elements.SighashDefault, s.genesis, idx, leaf)
 	if err != nil {
 		httpErr(w, 500, "sighash: %v", err)
 		return
 	}
-	sig, err := s.signer.SignPolicy(asset.ID, sh, PolicyContext{Action: "htlc-claim", AID: sender.AID, TxID: txid, InputIndex: idx})
+	// The claim is judged and recorded in one store update, before it is
+	// signed. A re-claim replaces the same HTLC's unmined claim there, and a
+	// signature that fails puts the earlier record back.
+	unlock := s.lockAsset(asset.ID)
+	defer unlock()
+	_, held, err := s.approve(move, &commitment{
+		rec:   store.TransferRecord{Txid: txid, Kind: "htlc-claim", ID: outpoint, Inputs: txInputs(tx)},
+		atoms: rec.Value, supersede: true,
+	})
 	if err != nil {
-		httpErr(w, 500, "%v", err)
+		refused(err)
 		return
 	}
-	outpoint := outpointString(tx.In[idx].Prevout)
-	if err := s.st.Update(func(st *store.State) error {
-		// A re-claim replaces the same HTLC's unmined claim, never a mined
-		// one, and never another HTLC's: two HTLCs of the same terms share a
-		// script, not an outpoint (#65).
-		kept := st.Transfers[:0]
-		for _, t := range st.Transfers {
-			if !(t.Kind == "htlc-claim" && t.ID == outpoint && t.Height < 0) {
-				kept = append(kept, t)
-			}
-		}
-		st.Transfers = append(kept, store.TransferRecord{
-			Txid: txid, Asset: asset.ID, SenderAID: sender.AID, Atoms: rec.Value, Height: -1,
-			Kind: "htlc-claim", ID: outpoint, Inputs: txInputs(tx),
-		})
-		return nil
-	}); err != nil {
-		httpErr(w, 500, "record the claim: %v", err)
+	sig, err := s.signer.SignPolicy(asset.ID, sh, PolicyContext{Action: "htlc-claim", AID: sender.AID, TxID: txid, InputIndex: idx})
+	if err != nil {
+		s.release(held)
+		httpErr(w, 500, "%v", err)
 		return
 	}
 	s.st.AppendLog("htlc-claim", map[string]any{"txid": txid, "seller": rec.SellerAID, "buyer": rec.BuyerAID,

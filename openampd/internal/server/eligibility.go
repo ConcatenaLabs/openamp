@@ -314,7 +314,7 @@ func (s *Server) handleOnboarding(w http.ResponseWriter, r *http.Request) {
 		Name  string `json:"name"`
 		URL   string `json:"url"`
 	}
-	if err := decodeBody(r, &req); err != nil {
+	if err := decodeBody(w, r, &req); err != nil {
 		httpErr(w, 400, "%v", err)
 		return
 	}

@@ -170,15 +170,17 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 	}
 	// The remainder at the order's own script stays the maker's.
 	atomsOut := map[string]uint64{}
-	if err := s.checkTransferAdmitting(tx, asset, sender, atomsOut, map[string]*store.User{spk: sender}); err != nil {
-		refuse(err)
-		return
-	}
-	var sent uint64
-	for _, a := range atomsOut {
-		sent += a
-	}
+	txid := tx.TxID()
+	move := &movement{asset: asset, sender: sender, tx: tx, admitted: map[string]*store.User{spk: sender}, txid: txid, atomsOut: atomsOut}
 	if dry {
+		if _, _, err := s.decide(move, nil); err != nil {
+			refuse(err)
+			return
+		}
+		var sent uint64
+		for _, a := range atomsOut {
+			sent += a
+		}
 		httpJSON(w, map[string]any{"ok": true, "atoms": sent})
 		return
 	}
@@ -189,9 +191,25 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 		httpErr(w, 500, "sighash: %v", err)
 		return
 	}
-	txid := tx.TxID()
+	// The fill is judged and recorded in one store update, before it is
+	// signed; a fill the node does not take is taken back.
+	unlock := s.lockAsset(asset.ID)
+	defer unlock()
+	_, held, err := s.approve(move, &commitment{rec: store.TransferRecord{
+		Txid: txid, Kind: "order-fill", ID: spk, Inputs: txInputs(tx),
+		Expires: time.Now().Add(pendingTTL).Unix(),
+	}})
+	if err != nil {
+		refuse(err)
+		return
+	}
+	var sent uint64
+	for _, a := range atomsOut {
+		sent += a
+	}
 	sig, err := s.signer.SignPolicy(asset.ID, sh, PolicyContext{Action: "order-fill", AID: sender.AID, TxID: txid, InputIndex: idx})
 	if err != nil {
+		s.release(held)
 		httpErr(w, 500, "%v", err)
 		return
 	}
@@ -201,20 +219,17 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 	tx.InWit[idx].ScriptWitness = [][]byte{sig, leaf, control}
 	signed := hex.EncodeToString(tx.Serialize())
 	if err := s.mempoolGate("order-fill", signed, map[string]any{"maker": sender.AID}); err != nil {
+		s.release(held)
 		httpErr(w, 409, "%v", err)
 		return
 	}
-	if _, err := s.wallet.SendRawTransaction(signed); err != nil {
+	if _, err := s.broadcast(signed); err != nil {
+		if !broadcastUnanswered(err) {
+			s.release(held)
+		}
 		httpErr(w, 409, "%v", err)
 		return
 	}
-	s.st.Update(func(st *store.State) error {
-		st.Transfers = append(st.Transfers, store.TransferRecord{
-			Txid: txid, Asset: asset.ID, SenderAID: sender.AID, Atoms: sent, Height: -1,
-			Expires: time.Now().Add(pendingTTL).Unix(), Kind: "order-fill", ID: spk,
-		})
-		return nil
-	})
 	s.st.AppendLog("order-fill", map[string]any{"txid": txid, "maker": sender.AID, "asset": asset.ID, "atoms": sent, "order": spk})
 	httpJSON(w, map[string]any{"txid": txid})
 }
