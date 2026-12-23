@@ -662,8 +662,10 @@ func (s *Server) handleDampIssuePrepare(w http.ResponseWriter, r *http.Request) 
 		"snapshot_hash":        pending.SnapshotHash,
 		"snapshot_sig_message": pending.SnapshotSigMsg,
 		"derive_snapshot":      deriveDoc,
-		"next": "run `opendamp derive --snapshot <derive_snapshot>` and POST its u_cmr, p_cmr (as verifier_cmr), " +
-			"g_cmr, pi and C_V(pi) spk to /v1/issuer/damp-assets/" + pending.ID + "/complete. " +
+		"next": "sign derive_snapshot with `opendamp snapshot-sign --snapshot <derive_snapshot> --issuer-privkey <key> --out <signed>` " +
+			"(or pass `--allow-unsigned-snapshot` for an unsigned draft), run " +
+			"`opendamp derive --snapshot <signed> --issuer-key " + req.IssuerUpdateKey + "` and POST its u_cmr, p_cmr (as verifier_cmr), " +
+			"g_cmr, pi, C_V(pi) spk, and snapshot_sig to /v1/issuer/damp-assets/" + pending.ID + "/complete. " +
 			"Nothing of asset " + assetDisplay + " exists on chain until you do.",
 	})
 }

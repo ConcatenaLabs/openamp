@@ -12,18 +12,20 @@ OpenDAMP pinning file and the token-covenants tool, and the `opendamp` tool.
 Every document openampd hands out is written to a file byte for byte and
 given to `opendamp` as it is; nothing is converted in between.
 
-  1. Issuance: POST /v1/issuer/damp-assets, `opendamp derive --snapshot
-     <derive_snapshot>`, POST /v1/issuer/damp-assets/{id}/complete with what
-     derive printed. The asset is issued and C_V(pi_0) holds q of V.
+  1. Issuance: POST /v1/issuer/damp-assets, `opendamp snapshot-sign` +
+     `opendamp derive --snapshot <signed_snapshot> --issuer-key <issuer>`,
+     POST /v1/issuer/damp-assets/{id}/complete with what derive printed and
+     snapshot_sig. The asset is issued and C_V(pi_0) holds q of V.
   2. Policy update (a freeze): POST /v1/issuer/damp-policy removing bob and
-     blacklisting an outpoint, `opendamp derive --snapshot <derive_snapshot>`,
+     blacklisting an outpoint, `opendamp snapshot-sign` + `opendamp derive`,
      `opendamp issuer-update --snapshot <derive_current> --next-snapshot
-     <derive_snapshot> --request <fee coin> --issuer-privkey <key>`, the issuer
-     signs to_sign, POST /v1/issuer/damp-policy/{id}/complete. The verifier
-     moves to C_V(pi_1) and GET /v1/snapshots serves seq 1.
+     <signed_next> --issuer-key <issuer> --request <fee coin>
+     --issuer-privkey <key>`, the issuer signs to_sign, POST
+     /v1/issuer/damp-policy/{id}/complete. The verifier moves to C_V(pi_1)
+     and GET /v1/snapshots serves seq 1.
   3. Under pi_1, a transfer from alice to carol settles, built by `opendamp
-     transfer-finalize` from the published seq-1 document; one to bob, whom
-     the update removed, is refused by the tool.
+     transfer-finalize --issuer-key <issuer>` from the signed seq-1 document;
+     one to bob, whom the update removed, is refused by the tool.
 
 DERIVE_OUT, when set, is a directory the derive documents are copied to (the
 opendamp repository keeps them as test fixtures).
@@ -144,8 +146,15 @@ class DampTwoPhaseE2E(BitcoinTestFramework):
             shutil.copy(path, os.path.join(DERIVE_OUT, name))
         return path, doc
 
-    def derive(self, path):
-        out = self.run([OPENDAMP, "derive", "--snapshot", path])
+    def sign_snapshot(self, path, issuer_sk, name):
+        out = os.path.join(self.tmp, name)
+        self.run([OPENDAMP, "snapshot-sign", "--snapshot", path,
+                  "--issuer-privkey", issuer_sk.hex(), "--out", out])
+        with open(out) as f:
+            return out, json.load(f)
+
+    def derive(self, path, issuer_key):
+        out = self.run([OPENDAMP, "derive", "--snapshot", path, "--issuer-key", issuer_key])
         lines = dict((l[:15].strip(), l[15:].strip()) for l in out.splitlines() if len(l) > 15)
         shapes = [l.split()[-1] for l in out.splitlines() if l.startswith("P   CMR")]
         return lines, shapes
@@ -211,7 +220,8 @@ class DampTwoPhaseE2E(BitcoinTestFramework):
         prep = json.loads(raw)
         self.generate(self.nodes[0], 1)
         snap0_file, snap0 = self.save_raw(raw, "derive_snapshot", "openampd-derive-issue.json")
-        lines, shapes = self.derive(snap0_file)
+        snap0_signed, snap0_signed_doc = self.sign_snapshot(snap0_file, sks["issuer"], "openampd-derive-issue-signed.json")
+        lines, shapes = self.derive(snap0_signed, pk["issuer"])
         assert lines["pi"] == prep["pi"] == snap0["pi"], (lines["pi"], prep["pi"])
         self.rec("issuance_derive", {"derive_snapshot_keys": sorted(snap0), "network": snap0["network"],
                                      "pi": lines["pi"], "whitelist_root": lines["whitelist root"],
@@ -219,6 +229,7 @@ class DampTwoPhaseE2E(BitcoinTestFramework):
         _, done = self.api_json("POST", "/v1/issuer/damp-assets/%s/complete" % prep["prepare_id"], {
             "user_cmr": lines["U   CMR"], "verifier_cmrs": shapes, "issuer_cmr": lines["G   CMR"],
             "pi": lines["pi"], "verifier_spk": lines["C_V(pi) spk"],
+            "snapshot_sig": snap0_signed_doc["issuer_sig"],
         }, token=ISSUER_TOKEN)
         self.generate(self.nodes[0], 1)
         issue_txid = done["txids"]["asset_issue"]
@@ -239,15 +250,17 @@ class DampTwoPhaseE2E(BitcoinTestFramework):
         assert cur_doc["pi"] == snap0["pi"] and next_doc["pi"] == pol["pi_next"]
         key = self.run([OPENDAMP, "outpoint-key", "--txid", frozen_outpoint["txid"], "--vout", "3"]).strip()
         assert next_doc["predicates"]["blacklist"]["entries"] == [key], next_doc["predicates"]["blacklist"]
-        nlines, nshapes = self.derive(next_file)
+        next_signed, _ = self.sign_snapshot(next_file, sks["issuer"], "openampd-derive-update-signed.json")
+        nlines, nshapes = self.derive(next_signed, pk["issuer"])
         assert nlines["pi"] == pol["pi_next"], (nlines["pi"], pol["pi_next"])
         req = {"sender": pk["alice"], "verifier_outpoint": pol["verifier_outpoint"],
                "fee": self.p2tr_fee_coin(node, generate_privkey())}
         req_file = os.path.join(self.tmp, "update-request.json")
         with open(req_file, "w") as f:
             json.dump(req, f)
-        signed_tx = self.run([OPENDAMP, "issuer-update", "--snapshot", cur_file, "--next-snapshot", next_file,
-                              "--request", req_file, "--issuer-privkey", sks["issuer"].hex()]).strip()
+        signed_tx = self.run([OPENDAMP, "issuer-update", "--snapshot", cur_file, "--next-snapshot", next_signed,
+                              "--issuer-key", pk["issuer"], "--request", req_file,
+                              "--issuer-privkey", sks["issuer"].hex()]).strip()
         sig = sign_schnorr(sks["issuer"], bytes.fromhex(pol["to_sign"])).hex()
         _, comp = self.api_json("POST", "/v1/issuer/damp-policy/%s/complete" % pol["policy_id"], {
             "sig": sig, "verifier_cmrs": nshapes, "verifier_spk": nlines["C_V(pi) spk"], "signed_tx": signed_tx,
@@ -271,13 +284,15 @@ class DampTwoPhaseE2E(BitcoinTestFramework):
         to_bob = dict(base, recipient=pk["bob"], fee=self.p2tr_fee_coin(node, generate_privkey()))
         with open(os.path.join(self.tmp, "to-bob.json"), "w") as f:
             json.dump(to_bob, f)
-        refused = self.run([OPENDAMP, "transfer-finalize", "--snapshot", next_file, "--request",
+        refused = self.run([OPENDAMP, "transfer-finalize", "--snapshot", next_signed,
+                            "--issuer-key", pk["issuer"], "--request",
                             os.path.join(self.tmp, "to-bob.json")], ok=False)
         self.rec("transfer_to_removed_holder_refused", refused)
         to_carol = dict(base, recipient=pk["carol"], fee=self.p2tr_fee_coin(node, generate_privkey()))
         with open(os.path.join(self.tmp, "to-carol.json"), "w") as f:
             json.dump(to_carol, f)
-        hexed = self.run([OPENDAMP, "transfer-finalize", "--snapshot", next_file, "--request",
+        hexed = self.run([OPENDAMP, "transfer-finalize", "--snapshot", next_signed,
+                          "--issuer-key", pk["issuer"], "--request",
                           os.path.join(self.tmp, "to-carol.json")]).strip()
         tr_txid = node.sendrawtransaction(hexed)
         self.generate(self.nodes[0], 1)

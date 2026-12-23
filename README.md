@@ -330,10 +330,11 @@ Configure it with `-dampregistry <path>` (or `OPENAMPD_DAMP_REGISTRY`), pointing
 
    `derive_snapshot` is the document `opendamp` reads: the published snapshot (`snapshot`) field for field, with its `pi`, both list roots and their entries, plus the three things a derivation needs that the snapshot does not carry: `issuer_update_key`, `network` and the chain's `genesis` hash. Save it to a file as it is; nothing in it needs editing.
 
-2. **The operator runs the Rust toolchain** on the returned document, which compiles the three programs and prints their CMRs, `C_V(pi_0)`'s scriptPubKey and its own `pi`:
+2. **The issuer signs the prepared snapshot and runs the Rust toolchain**, which verifies the issuer signature, compiles the three programs and prints their CMRs, `C_V(pi_0)`'s scriptPubKey and its own `pi` (pass `--allow-unsigned-snapshot` instead of `--issuer-key` only when deriving from an unsigned draft):
 
    ```sh
-   opendamp derive --snapshot derive_snapshot.json
+   opendamp snapshot-sign --snapshot derive_snapshot.json --issuer-privkey <key> --out derive_snapshot.signed.json
+   opendamp derive --snapshot derive_snapshot.signed.json --issuer-key <issuer_update_key>
    ```
 
 3. **`POST /v1/issuer/damp-assets/{prepare_id}/complete`** mints the asset straight into `C_U(holder)` and locks q of V into `C_V(pi_0)` in **one** transaction, so the asset never exists without its verifier output and therefore never moves unpoliced. The same transaction moves the asset's reissuance token into its supply cap and V's reissuance token into its own covenant (below), so this server's wallet holds neither.
@@ -376,7 +377,7 @@ This hits the same seam issuance does and resolves it the same way, so a policy 
 
    `reason` is **required** and is written to the public transparency log BEFORE anything is signed, exactly as a clawback's is. The endpoint recomputes both roots and `pi_{n+1}` from the snapshot chain, builds and validates snapshot n+1, records a pending update, and returns `{"policy_id", "seq", "prev_pi", "pi_next", "whitelist", "blacklist", "contracts", "change", "snapshot", "to_sign", "verifier_outpoint", "verifier_cmr_current", "derive_snapshot", "derive_current", "next"}`. `derive_snapshot` is snapshot n+1 and `derive_current` the published snapshot n, each in the form `opendamp` reads (as at issuance). Nothing is signed, published or broadcast. Refusals are the requests that would publish a policy the issuer did not mean: an empty holder list, a duplicate addition, a removal of something not listed, a contract template the network's verifier cannot recognise, a change that changes nothing.
 
-2. **The issuer's toolchain** runs `opendamp derive --snapshot <derive_snapshot>` for the new `p_cmr` and `C_V(pi_{n+1})` address, and `opendamp issuer-update --snapshot <derive_current> --next-snapshot <derive_snapshot> --request <fee coin> --issuer-privkey <key>` for the finished, signed respend. The issuer brings its own fee coin: this is the issuer's transaction, not the operator's.
+2. **The issuer's toolchain** signs `<derive_snapshot>` with `opendamp snapshot-sign --snapshot <derive_snapshot> --issuer-privkey <key> --out <signed>`, runs `opendamp derive --snapshot <signed> --issuer-key <issuer_update_key>` for the new `p_cmr` and `C_V(pi_{n+1})` address, and `opendamp issuer-update --snapshot <derive_current> --next-snapshot <signed> --issuer-key <issuer_update_key> --request <fee coin> --issuer-privkey <key>` for the finished, signed respend (use `--allow-unsigned-snapshot` if working with an unsigned draft). The issuer brings its own fee coin: this is the issuer's transaction, not the operator's.
 
 3. **`POST /v1/issuer/damp-policy/{id}/complete`** with `{"sig", "verifier_cmr", "verifier_spk": "<optional>", "signed_tx"}`. `sig` is the issuer update key's BIP340 signature over `to_sign` (the tagged snapshot hash), which is the same signature every published seq after 0 has always required, and it is checked FIRST. `verifier_cmr` must **differ** from the current one — an unchanged CMR means the derivation ran against the old policy — and a supplied `verifier_spk` must equal the address derived from it. `signed_tx` is checked structurally: it must consume the recorded verifier outpoint and recreate `C_V` at the new address carrying exactly q of the verifier asset. Only then does it run the mempool gate, broadcast, and publish seq n+1. Replaying a completed update returns the same txid with `"idempotent": true` and never broadcasts or publishes twice.
 
