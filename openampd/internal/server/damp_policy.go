@@ -320,9 +320,10 @@ func (s *Server) handleDampPolicyPrepare(w http.ResponseWriter, r *http.Request)
 			"because it would recreate the old policy.",
 		"derive_snapshot": deriveDoc,
 		"derive_current":  deriveCurrent,
-		"next": "run `opendamp derive --snapshot <derive_snapshot>` for the new verifier CMR and address, then " +
-			"`opendamp issuer-update --snapshot <derive_current> --next-snapshot <derive_snapshot> --request <fee utxo> --issuer-privkey <key>` " +
-			"for the signed respend, and POST both to /v1/issuer/damp-policy/" + pending.ID + "/complete with your signature over to_sign. " +
+		"next": "sign derive_snapshot with `opendamp snapshot-sign --snapshot <derive_snapshot> --issuer-privkey <key> --out <signed>`, " +
+			"run `opendamp derive --snapshot <signed> --issuer-key " + asset.Damp.IssuerUpdateKey + "` for the new verifier CMR and address, then " +
+			"`opendamp issuer-update --snapshot <derive_current> --next-snapshot <signed> --issuer-key " + asset.Damp.IssuerUpdateKey + " --request <fee utxo> --issuer-privkey <key>` " +
+			"for the signed respend (pass `--allow-unsigned-snapshot` if deriving from an unsigned draft), and POST both to /v1/issuer/damp-policy/" + pending.ID + "/complete with your signature over to_sign. " +
 			"Nothing is published or broadcast until you do, and holders keep transferring under the current policy until it confirms.",
 	})
 }

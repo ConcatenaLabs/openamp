@@ -190,7 +190,12 @@ class VerifierTokenE2E(BitcoinTestFramework):
         snap_file = os.path.join(self.tmp, "snapshot-seq0.json")
         with open(snap_file, "w") as f:
             json.dump(snap, f)
-        derived = self.run([OPENDAMP, "derive", "--snapshot", snap_file])
+        snap_signed = os.path.join(self.tmp, "snapshot-seq0-signed.json")
+        self.run([OPENDAMP, "snapshot-sign", "--snapshot", snap_file,
+                  "--issuer-privkey", issuer_sk.hex(), "--out", snap_signed])
+        with open(snap_signed) as f:
+            snap_signed_doc = json.load(f)
+        derived = self.run([OPENDAMP, "derive", "--snapshot", snap_signed, "--issuer-key", issuer])
         lines = dict((l[:15].strip(), l[15:].strip()) for l in derived.splitlines() if len(l) > 15)
         shape_cmrs = [l.split()[-1] for l in derived.splitlines() if l.startswith("P   CMR")]
         cv_spk = lines["C_V(pi) spk"]
@@ -198,7 +203,7 @@ class VerifierTokenE2E(BitcoinTestFramework):
                              "verifier_cmrs": shape_cmrs, "cv_spk": cv_spk})
         _, done = self.api("POST", "/v1/issuer/damp-assets/%s/complete" % prep["prepare_id"], {
             "user_cmr": lines["U   CMR"], "verifier_cmrs": shape_cmrs, "issuer_cmr": lines["G   CMR"],
-            "pi": lines["pi"], "verifier_spk": cv_spk,
+            "pi": lines["pi"], "verifier_spk": cv_spk, "snapshot_sig": snap_signed_doc["issuer_sig"],
         }, token=ISSUER_TOKEN)
         self.generate(self.nodes[0], 1)
         issue_txid = done["txids"]["asset_issue"]
@@ -242,10 +247,12 @@ class VerifierTokenE2E(BitcoinTestFramework):
         del unrecorded["verifier_token"]
         with open(halt_file + ".bare", "w") as f:
             json.dump(unrecorded, f)
-        refused = self.run([OPENDAMP, "halt", "--snapshot", snap_file, "--to-spk", "6a", "--request",
+        refused = self.run([OPENDAMP, "halt", "--snapshot", snap_signed, "--issuer-key", issuer,
+                            "--to-spk", "6a", "--request",
                             halt_file + ".bare", "--issuer-privkey", issuer_sk.hex()], ok=False)
         self.rec("opendamp_refuses_a_halt_that_does_not_record", refused)
-        doc = json.loads(self.run([OPENDAMP, "halt", "--snapshot", snap_file, "--to-spk", "6a", "--request", halt_file,
+        doc = json.loads(self.run([OPENDAMP, "halt", "--snapshot", snap_signed, "--issuer-key", issuer,
+                                   "--to-spk", "6a", "--request", halt_file,
                                    "--issuer-privkey", issuer_sk.hex()]))
         signed = self.tool("record", "--instance", inst_file, "--key-file", issuer_file, request=doc)
         halt_txid = node.sendrawtransaction(signed["hex"])
@@ -287,7 +294,8 @@ class VerifierTokenE2E(BitcoinTestFramework):
         tr_file = os.path.join(self.tmp, "transfer.json")
         with open(tr_file, "w") as f:
             json.dump(transfer, f)
-        hexed = self.run([OPENDAMP, "transfer-finalize", "--snapshot", snap_file, "--request", tr_file]).strip()
+        hexed = self.run([OPENDAMP, "transfer-finalize", "--snapshot", snap_signed,
+                          "--issuer-key", issuer, "--request", tr_file]).strip()
         tr_txid = node.sendrawtransaction(hexed)
         self.generate(self.nodes[0], 1)
         assert node.getrawtransaction(tr_txid, True)["confirmations"] >= 1

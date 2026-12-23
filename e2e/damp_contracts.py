@@ -143,8 +143,15 @@ class DampContractsE2E(BitcoinTestFramework):
             f.write(doc if isinstance(doc, str) else json.dumps(doc))
         return path
 
-    def derive(self, path, *owners):
-        args = [OPENDAMP, "derive", "--snapshot", path]
+    def sign_snapshot(self, path, issuer_sk, name):
+        out = os.path.join(self.tmp, name)
+        self.run([OPENDAMP, "snapshot-sign", "--snapshot", path,
+                  "--issuer-privkey", issuer_sk.hex(), "--out", out])
+        with open(out) as f:
+            return out, json.load(f)
+
+    def derive(self, path, issuer_key, *owners):
+        args = [OPENDAMP, "derive", "--snapshot", path, "--issuer-key", issuer_key]
         for o in owners:
             args += ["--owner", o]
         out = self.run(args)
@@ -208,20 +215,22 @@ class DampContractsE2E(BitcoinTestFramework):
         node.lockunspent(False, [{"txid": txid, "vout": vout}])
         return {"txid": txid, "vout": vout, "value": atoms, "spk": spk}
 
-    def policy_update(self, node, asset, body, sks, cur_label):
+    def policy_update(self, node, asset, body, sks, issuer_key, cur_label):
         """Both phases of a policy update through openampd and opendamp; returns
-        the prepare reply, the derive lines of the next policy and its file."""
+        the prepare reply, the derive lines of the next policy and its signed file."""
         _, raw = self.api("POST", "/v1/issuer/damp-policy", dict(body, asset=asset), token=ISSUER_TOKEN)
         pol = json.loads(raw)
         next_file = self.write("next-%s.json" % cur_label, pol["derive_snapshot"])
         cur_file = self.write("cur-%s.json" % cur_label, pol["derive_current"])
-        nlines, nshapes, _ = self.derive(next_file)
+        next_signed, _ = self.sign_snapshot(next_file, sks["issuer"], "next-%s-signed.json" % cur_label)
+        nlines, nshapes, _ = self.derive(next_signed, issuer_key)
         assert nlines["pi"] == pol["pi_next"], (nlines["pi"], pol["pi_next"])
         req = {"sender": "00" * 32, "verifier_outpoint": pol["verifier_outpoint"],
                "fee": self.p2tr_fee_coin(node, generate_privkey())}
         req_file = self.write("update-%s.json" % cur_label, req)
-        signed_tx = self.run([OPENDAMP, "issuer-update", "--snapshot", cur_file, "--next-snapshot", next_file,
-                              "--request", req_file, "--issuer-privkey", sks["issuer"].hex()]).strip()
+        signed_tx = self.run([OPENDAMP, "issuer-update", "--snapshot", cur_file, "--next-snapshot", next_signed,
+                              "--issuer-key", issuer_key, "--request", req_file,
+                              "--issuer-privkey", sks["issuer"].hex()]).strip()
         sig = sign_schnorr(sks["issuer"], bytes.fromhex(pol["to_sign"])).hex()
         _, craw = self.api("POST", "/v1/issuer/damp-policy/%s/complete" % pol["policy_id"], {
             "sig": sig, "verifier_cmrs": nshapes, "verifier_spk": nlines["C_V(pi) spk"], "signed_tx": signed_tx,
@@ -231,7 +240,7 @@ class DampContractsE2E(BitcoinTestFramework):
         utx = node.getrawtransaction(comp["txid"], True)
         cv = [o["n"] for o in utx["vout"] if o["scriptPubKey"]["hex"] == nlines["C_V(pi) spk"]]
         assert utx["confirmations"] >= 1 and len(cv) == 1
-        return pol, comp, nlines, next_file, {"txid": comp["txid"], "vout": cv[0]}
+        return pol, comp, nlines, next_signed, {"txid": comp["txid"], "vout": cv[0]}
 
     def with_daemon(self, node):
         node = node.get_wallet_rpc(self.default_wallet_name)
@@ -253,11 +262,13 @@ class DampContractsE2E(BitcoinTestFramework):
         prep = json.loads(raw)
         self.generate(self.nodes[0], 1)
         snap0_file = self.write("snap0.json", prep["derive_snapshot"])
-        lines, shapes, _ = self.derive(snap0_file)
+        snap0_signed, snap0_signed_doc = self.sign_snapshot(snap0_file, sks["issuer"], "snap0-signed.json")
+        lines, shapes, _ = self.derive(snap0_signed, pk["issuer"])
         assert lines["contracts"] == "none" and lines["pi"] == prep["pi"]
         _, raw = self.api("POST", "/v1/issuer/damp-assets/%s/complete" % prep["prepare_id"], {
             "user_cmr": lines["U   CMR"], "verifier_cmrs": shapes, "issuer_cmr": lines["G   CMR"],
             "pi": lines["pi"], "verifier_spk": lines["C_V(pi) spk"],
+            "snapshot_sig": snap0_signed_doc["issuer_sig"],
         }, token=ISSUER_TOKEN)
         done = json.loads(raw)
         self.generate(self.nodes[0], 1)
@@ -276,7 +287,7 @@ class DampContractsE2E(BitcoinTestFramework):
         self.rec("unknown_template_refused", {"status": code, "error": json.loads(data)["error"]})
         pol, comp, nlines, seq1_file, verifier = self.policy_update(
             node, asset, {"add_contracts": [GUARDED], "reason": "holders may rest the asset in SeqDEX orders"},
-            sks, "list")
+            sks, pk["issuer"], "list")
         assert nlines["contracts"].startswith(GUARDED + " "), nlines["contracts"]
         _, latest = self.api("GET", "/v1/snapshots?asset=" + asset)
         latest = json.loads(latest)
@@ -290,14 +301,15 @@ class DampContractsE2E(BitcoinTestFramework):
                             "derive_line": nlines["contracts"]})
 
         # ---- 3. into an order, and out of it ---------------------------------------
-        lines1, _, cu = self.derive(seq1_file, pk["alice"], pk["bob"])
+        lines1, _, cu = self.derive(seq1_file, pk["issuer"], pk["alice"], pk["bob"])
         cv_spk = lines1["C_V(pi) spk"]
         maker_spk = bytes.fromhex(node.getaddressinfo(node.getnewaddress("", "bech32"))["scriptPubKey"])
         height = node.getblockcount()
         terms = {"asset_b": self.X, "rate_num": 3, "rate_den": 2, "min_lot": 100,
                  "maker": hashlib.sha256(maker_spk).hexdigest(), "expiry": height + 500}
         terms_file = self.write("terms.json", terms)
-        order = json.loads(self.run([OPENDAMP, "order-address", "--snapshot", seq1_file, "--owner", pk["alice"],
+        order = json.loads(self.run([OPENDAMP, "order-address", "--snapshot", seq1_file,
+                                     "--issuer-key", pk["issuer"], "--owner", pk["alice"],
                                      "--terms", terms_file]))
         order_spk = bytes.fromhex(order["script_pubkey"])
         v_asset = done["verifier_asset"]
@@ -323,7 +335,8 @@ class DampContractsE2E(BitcoinTestFramework):
         # The wallet signs its fee coin first; the covenant witnesses go on after,
         # since no signature commits to another input's witness.
         doc["tx"] = node.signrawtransactionwithwallet(doc["tx"])["hex"]
-        out = json.loads(self.run([OPENDAMP, "contract-verifier", "--snapshot", seq1_file, "--transaction",
+        out = json.loads(self.run([OPENDAMP, "contract-verifier", "--snapshot", seq1_file,
+                                   "--issuer-key", pk["issuer"], "--transaction",
                                    self.write("entry.json", doc), "--sender-privkey", sks["alice"].hex()]))
         signed = {"hex": out["tx"]}
         acc = node.testmempoolaccept([signed["hex"]])[0]
@@ -354,7 +367,8 @@ class DampContractsE2E(BitcoinTestFramework):
                            {"index": 3, "role": "order", "terms": terms}]}
         doc["tx"] = node.signrawtransactionwithwallet(doc["tx"])["hex"]
         fill_doc = self.write("fill.json", doc)
-        out = json.loads(self.run([OPENDAMP, "contract-verifier", "--snapshot", seq1_file, "--transaction", fill_doc]))
+        out = json.loads(self.run([OPENDAMP, "contract-verifier", "--snapshot", seq1_file,
+                                   "--issuer-key", pk["issuer"], "--transaction", fill_doc]))
         # The order's own witness, with no compiler: the data leaf's bytes and
         # PATH Left(true) (0x40), its pinned fill program, its root and control block.
         fills = json.load(open(FILLS))
@@ -376,7 +390,7 @@ class DampContractsE2E(BitcoinTestFramework):
 
         # ---- 4. take the template off the list ----------------------------------
         pol2, comp2, nlines2, seq2_file, _ = self.policy_update(
-            node, asset, {"remove_contracts": [GUARDED], "reason": "orders closed"}, sks, "delist")
+            node, asset, {"remove_contracts": [GUARDED], "reason": "orders closed"}, sks, pk["issuer"], "delist")
         assert nlines2["contracts"] == "none"
         _, latest = self.api("GET", "/v1/snapshots?asset=" + asset)
         latest = json.loads(latest)
@@ -399,7 +413,8 @@ class DampContractsE2E(BitcoinTestFramework):
                "inputs": [{"index": 1, "role": "order", "terms": terms}],
                "outputs": [{"index": 1, "role": "pay", "owner": pk["bob"]},
                            {"index": 3, "role": "order", "terms": terms}]}
-        refused = self.run([OPENDAMP, "contract-verifier", "--snapshot", seq2_file, "--transaction",
+        refused = self.run([OPENDAMP, "contract-verifier", "--snapshot", seq2_file,
+                            "--issuer-key", pk["issuer"], "--transaction",
                             self.write("fill-delisted.json", doc)], ok=False)
         assert "does not list %s" % GUARDED in refused, refused
         self.rec("delisted", {"txid": comp2["txid"], "seq": latest["seq"], "change": pol2["change"],
