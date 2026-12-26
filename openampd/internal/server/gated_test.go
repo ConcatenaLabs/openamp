@@ -54,6 +54,32 @@ func TestGatedOrderPlacement(t *testing.T) {
 		_, _, err := f.s.admitOrderOutputs(tx, f.asset, f.seller, r)
 		wantRefusal(t, err, "order")
 	}
+
+	// A placement using the pre-upgrade unguarded refund leaf is refused.
+	makerTree, err := f.s.treeFor(f.seller, f.asset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var assetID [32]byte
+	copy(assetID[:], explicitAssetCommit(f.asset.ID)[1:])
+	legacyTerms := elements.GatedOrderTerms{
+		PolicyX:      elements.MustHex32(f.asset.PolicyPub),
+		Fill:         testFill,
+		Expiry:       expiry,
+		MakerProgram: makerTree.OutputKey,
+		Asset:        assetID,
+	}
+	if f.asset.Clawback {
+		x := elements.MustHex32(f.asset.IssuerPub)
+		legacyTerms.IssuerX = &x
+	}
+	legacyTree, err := elements.GatedOrderTreeLegacy(legacyTerms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyTx := &elements.Tx{Version: 2, Out: []*elements.TxOut{f.out(legacyTree.ScriptPubKey(), 500)}}
+	_, _, err = f.s.admitOrderOutputs(legacyTx, f.asset, f.seller, req)
+	wantRefusal(t, err, "order")
 }
 
 func attachStubMempoolNode(t *testing.T, f *htlcFixture) {

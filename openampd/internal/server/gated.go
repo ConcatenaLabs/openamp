@@ -159,6 +159,25 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 		return
 	}
 	if hex.EncodeToString(tree.ScriptPubKey()) != spk {
+		if makerTree, merr := s.treeFor(sender, asset); merr == nil {
+			var assetID [32]byte
+			copy(assetID[:], explicitAssetCommit(asset.ID)[1:])
+			legacyTerms := elements.GatedOrderTerms{
+				PolicyX:      elements.MustHex32(asset.PolicyPub),
+				Fill:         fill,
+				Expiry:       rec.Expiry,
+				MakerProgram: makerTree.OutputKey,
+				Asset:        assetID,
+			}
+			if asset.Clawback {
+				x := elements.MustHex32(asset.IssuerPub)
+				legacyTerms.IssuerX = &x
+			}
+			if legacyTree, lerr := elements.GatedOrderTreeLegacy(legacyTerms); lerr == nil && hex.EncodeToString(legacyTree.ScriptPubKey()) == spk {
+				refuse(refuseCode("order", "pre-upgrade gated order cannot be filled; refund at expiry"))
+				return
+			}
+		}
 		refuse(fmt.Errorf("order %s no longer rebuilds from its record", spk))
 		return
 	}

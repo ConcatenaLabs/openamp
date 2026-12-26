@@ -31,6 +31,7 @@ import (
 // value:
 //
 //	OP_PUSHCURRENTINPUTINDEX OP_0 OP_EQUALVERIFY
+//	OP_PUSHCURRENTINPUTINDEX OP_INSPECTINPUTISSUANCE OP_0 OP_EQUALVERIFY
 //	OP_PUSHCURRENTINPUTINDEX OP_DUP OP_DUP
 //	OP_INSPECTOUTPUTSCRIPTPUBKEY <version> OP_EQUALVERIFY <program> OP_EQUALVERIFY
 //	OP_INSPECTOUTPUTASSET OP_1 OP_EQUALVERIFY <asset> OP_EQUALVERIFY
@@ -61,6 +62,7 @@ const (
 	opDup                    = 0x76
 	op0                      = 0x00
 	op1                      = 0x51
+	opInspectInputIssuance   = 0xcc
 	opPushCurrentInputIndex  = 0xcd
 	opInspectOutputAsset     = 0xce
 	opInspectOutputValue     = 0xcf
@@ -108,12 +110,23 @@ func (t *SwapHTLCTerms) check() error {
 // SwapHTLCTree builds the HTLC: leaves "claim", "refund" and, with
 // clawback, "claw".
 func SwapHTLCTree(t SwapHTLCTerms) (*TapTree, error) {
+	return swapHTLCTree(t, true)
+}
+
+// SwapHTLCTreeLegacy builds the pre-upgrade HTLC without the refund leaf's
+// input-issuance guard, for claiming or refunding in-flight pre-upgrade coins.
+// Never use for new locks.
+func SwapHTLCTreeLegacy(t SwapHTLCTerms) (*TapTree, error) {
+	return swapHTLCTree(t, false)
+}
+
+func swapHTLCTree(t SwapHTLCTerms, guardIssuance bool) (*TapTree, error) {
 	if err := t.check(); err != nil {
 		return nil, err
 	}
 	leaves := []Leaf{
 		{Name: "claim", Script: append(hashLock(t.Hash), CheckSigPair(t.BuyerX, t.PolicyX)...)},
-		{Name: "refund", Script: append(timeLock(t.TSeq), home(1, t.SellerProgram[:], t.Asset, t.Value)...)},
+		{Name: "refund", Script: append(timeLock(t.TSeq), homeScript(1, t.SellerProgram[:], t.Asset, t.Value, guardIssuance)...)},
 	}
 	if t.IssuerX != nil {
 		leaves = append(leaves, Leaf{Name: "claw", Script: CheckSigPair(*t.IssuerX, t.PolicyX)})
@@ -123,6 +136,16 @@ func SwapHTLCTree(t SwapHTLCTerms) (*TapTree, error) {
 
 // FeePotTree builds the fee pot: leaves "claim" and "refund".
 func FeePotTree(t FeePotTerms) (*TapTree, error) {
+	return feePotTree(t, true)
+}
+
+// FeePotTreeLegacy builds the pre-upgrade fee pot without the refund leaf's
+// input-issuance guard, for claiming or refunding in-flight pre-upgrade coins.
+func FeePotTreeLegacy(t FeePotTerms) (*TapTree, error) {
+	return feePotTree(t, false)
+}
+
+func feePotTree(t FeePotTerms, guardIssuance bool) (*TapTree, error) {
 	if t.TSeq < MinTimeLock {
 		return nil, fmt.Errorf("T_seq %d is a height: every swap lock is a time (>= %d)", t.TSeq, MinTimeLock)
 	}
@@ -142,7 +165,7 @@ func FeePotTree(t FeePotTerms) (*TapTree, error) {
 	claim = append(claim, opCheckSig)
 	return BuildTree(NUMS,
 		Leaf{Name: "claim", Script: claim},
-		Leaf{Name: "refund", Script: append(timeLock(t.TSeq), home(t.SellerVersion, t.SellerProgram, t.FeeAsset, t.Value)...)},
+		Leaf{Name: "refund", Script: append(timeLock(t.TSeq), homeScript(t.SellerVersion, t.SellerProgram, t.FeeAsset, t.Value, guardIssuance)...)},
 	)
 }
 
@@ -156,10 +179,14 @@ func timeLock(t uint32) []byte {
 	return append(pushNum(int64(t)), opCheckLockTimeVerify, opDrop)
 }
 
-// home: the coin is input 0, and output 0 pays exactly value of asset to the
-// witness program of the given version.
-func home(version byte, program []byte, asset [32]byte, value uint64) []byte {
+// homeScript: the coin is input 0, carries no issuance (when guardIssuance is
+// true), and output 0 pays exactly value of asset to the witness program of the
+// given version.
+func homeScript(version byte, program []byte, asset [32]byte, value uint64, guardIssuance bool) []byte {
 	s := []byte{opPushCurrentInputIndex, op0, opEqualVerify}
+	if guardIssuance {
+		s = append(s, opPushCurrentInputIndex, opInspectInputIssuance, op0, opEqualVerify)
+	}
 	s = append(s, opPushCurrentInputIndex, opDup, opDup, opInspectOutputScriptPub)
 	if version == 0 {
 		s = append(s, op0)
