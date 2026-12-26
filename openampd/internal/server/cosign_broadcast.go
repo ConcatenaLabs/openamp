@@ -90,6 +90,14 @@ func checkSenderSig(tx *elements.Tx, sender *store.User, sigHex string) error {
 	return nil
 }
 
+// checkExpiryTime refuses a broadcast once its signed expiry has passed.
+func (s *Server) checkExpiryTime(expiresAt int64) error {
+	if !s.now().Before(time.Unix(expiresAt, 0)) {
+		return refuseCode("expired", "the sender's offer expired at %s", time.Unix(expiresAt, 0).UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
 // checkExpiry verifies the sender's signed expiry and that it has not passed.
 func (s *Server) checkExpiry(tx *elements.Tx, sender *store.User, expiresAt int64, sigHex string) error {
 	if expiresAt <= 0 || sigHex == "" {
@@ -115,43 +123,71 @@ func (s *Server) checkExpiry(tx *elements.Tx, sender *store.User, expiresAt int6
 	if err != nil || !sig.Verify(digest[:], pk) {
 		return fmt.Errorf("expiry_sig is not the sender's signature over this transaction and expiry")
 	}
-	if !s.now().Before(time.Unix(expiresAt, 0)) {
-		return refuseCode("expired", "the sender's offer expired at %s", time.Unix(expiresAt, 0).UTC().Format(time.RFC3339))
+	return s.checkExpiryTime(expiresAt)
+}
+
+// userSigError marks a client-supplied user_sigs mismatch (surfaced as HTTP 409)
+// distinct from internal sighash or key parsing errors (HTTP 500).
+type userSigError struct{ msg string }
+
+func (e *userSigError) Error() string { return e.msg }
+
+// verifyUserSigs checks the sender's signature on each claimed input against
+// the sighash this server computes, before the policy signer runs.
+func verifyUserSigs(tx *elements.Tx, spent []*elements.SpentOutput, sender *store.User,
+	inputs []int, userSigs map[string]string, leaf []byte, genesis [32]byte) (map[int][]byte, map[int][32]byte, error) {
+	pkb, err := hex.DecodeString(sender.Pubkeys[0])
+	if err != nil {
+		return nil, nil, err
 	}
-	return nil
+	pk, err := schnorr.ParsePubKey(pkb)
+	if err != nil {
+		return nil, nil, err
+	}
+	verified := make(map[int][]byte, len(inputs))
+	sighashes := make(map[int][32]byte, len(inputs))
+	for _, idx := range inputs {
+		sh, err := elements.TaprootSighash(tx, spent, elements.SighashDefault, genesis, idx, leaf)
+		if err != nil {
+			return nil, nil, err
+		}
+		raw, err := hex.DecodeString(userSigs[strconv.Itoa(idx)])
+		if err != nil {
+			return nil, nil, &userSigError{fmt.Sprintf("user_sigs[%d]: %v", idx, err)}
+		}
+		sig, err := schnorr.ParseSignature(raw)
+		if err != nil || !sig.Verify(sh[:], pk) {
+			return nil, nil, &userSigError{fmt.Sprintf("user_sigs[%d] is not the sender's signature over this input", idx)}
+		}
+		verified[idx] = raw
+		sighashes[idx] = sh
+	}
+	return verified, sighashes, nil
 }
 
 // completeAndBroadcast puts each claimed input's witness together, the policy
-// signature and the sender's (checked against the sighash this server
-// computed), and broadcasts. Every other input must arrive signed. Nothing is
-// recorded unless the node takes the transaction.
-func (s *Server) completeAndBroadcast(tx *elements.Tx, spent []*elements.SpentOutput, sender *store.User,
-	policySigs map[int][]byte, userSigs map[string]string, leaf, control []byte) (string, error) {
-	pkb, _ := hex.DecodeString(sender.Pubkeys[0])
-	pk, err := schnorr.ParsePubKey(pkb)
-	if err != nil {
-		return "", err
-	}
+// signature and the verified sender signature, checks the mempool gate and
+// signed expiry immediately before submission, and broadcasts. Every other
+// input must arrive signed. The caller records the approval and any placement
+// metadata before calling this, undoes them on a definite rejection, and keeps
+// them if the broadcast outcome is uncertain.
+func (s *Server) completeAndBroadcast(tx *elements.Tx, sender *store.User,
+	policySigs, userSigs map[int][]byte, leaf, control []byte, expiresAt int64) (string, error) {
 	for len(tx.InWit) < len(tx.In) {
 		tx.InWit = append(tx.InWit, &elements.TxInWitness{})
 	}
 	for idx, polSig := range policySigs {
-		sh, err := elements.TaprootSighash(tx, spent, elements.SighashDefault, s.genesis, idx, leaf)
-		if err != nil {
-			return "", err
-		}
-		raw, err := hex.DecodeString(userSigs[strconv.Itoa(idx)])
-		if err != nil {
-			return "", fmt.Errorf("user_sigs[%d]: %v", idx, err)
-		}
-		sig, err := schnorr.ParseSignature(raw)
-		if err != nil || !sig.Verify(sh[:], pk) {
-			return "", fmt.Errorf("user_sigs[%d] is not the sender's signature over this input", idx)
+		raw, ok := userSigs[idx]
+		if !ok {
+			return "", &userSigError{fmt.Sprintf("user_sigs[%d] is not the sender's signature over this input", idx)}
 		}
 		tx.InWit[idx].ScriptWitness = [][]byte{polSig, raw, leaf, control}
 	}
 	signed := hex.EncodeToString(tx.Serialize())
 	if err := s.mempoolGate("cosign-broadcast", signed, map[string]any{"sender": sender.AID}); err != nil {
+		return "", err
+	}
+	if err := s.checkExpiryTime(expiresAt); err != nil {
 		return "", err
 	}
 	return s.broadcast(signed)

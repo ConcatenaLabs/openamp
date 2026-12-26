@@ -121,7 +121,7 @@ The wallet signs each sighash with BIP340 Schnorr under its enclave key. Pending
 
 `sender_sig` is the sender's BIP340 signature, by its enclave key, over `tagged_hash("openamp-cosign-v1", txid)`, where `txid` is the 32 bytes of the displayed txid. A co-sign hands the caller the policy signature to broadcast whenever it likes, so only the sender may ask for one: without this signature, or with anyone else's, the request is refused (403, code `sender_sig`) before anything else is judged. A counterparty holding the sender's input signature cannot get the policy signature this way; a trade goes through the broadcast below, which enforces the sender's expiry. A claim of a swap HTLC needs no `sender_sig` (see "Claiming").
 
-`inputs` are the indices spending the sender's enclave outputs. The server checks that each claimed input really is the sender's enclave output, that no unclaimed input spends this asset's enclaves, and runs the same policy engine. Response (the caller assembles the witnesses and broadcasts):
+`inputs` are the distinct indices spending the sender's enclave outputs (at least one for every ordinary transfer, lock, or order placement). Every transaction input must spend a distinct outpoint. The server checks that each claimed input really is the sender's enclave output, that no unclaimed input spends this asset's enclaves, that the claimed inputs of this asset balance its outputs (burns included; claimed inputs of other assets are skipped so stray coins sent to an enclave remain recoverable), and runs the same policy engine. Response (the caller assembles the witnesses and broadcasts):
 
 ```json
 {"sigs": [{"input": 0, "sighash": "...", "policy_sig": "...",
@@ -138,7 +138,7 @@ Witness stack for an enclave input, bottom to top: `<policy sig> <user sig> <lea
   - `expires_at`: a Unix time.
   - `expiry_sig`: the sender's BIP340 signature over `tagged_hash("openamp-dvp-v1", txid || expires_at)`. Here `txid` is the 32 bytes of the displayed txid and `expires_at` is 8 bytes big-endian.
 
-  This server refuses the trade from `expires_at` on (403, code `expired`), so a trade the sender signed cannot be used after the time the sender chose. Every other input must arrive signed. The answer is `{"txid"}`, and the trade is recorded only once the node has taken it. A claim of a swap HTLC is never broadcast this way, because its buyer adds the secret.
+  This server refuses the trade from `expires_at` on (403, code `expired`), so a trade the sender signed cannot be used after the time the sender chose. Every other input must arrive signed. The answer is `{"txid"}`. The approval (and any HTLC or gated-order placement metadata) is recorded provisionally before submission, undone on a definite refusal, and retained if the node does not answer. A claim of a swap HTLC is never broadcast this way, because its buyer adds the secret.
 
 `e2e/dvp.py` runs a trade through both steps against a node.
 

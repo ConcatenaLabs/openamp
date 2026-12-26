@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/hex"
 	"fmt"
+	"math"
 	"net/http"
 	"time"
 
@@ -162,11 +163,40 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 		return
 	}
 	assetCommit := hex.EncodeToString(explicitAssetCommit(asset.ID))
+	if hex.EncodeToString(spent[idx].Asset) != assetCommit {
+		refuse(refuseCode("order", "input %d does not carry this asset", idx))
+		return
+	}
+	inVal, ok := elements.ExplicitValueAmount(spent[idx].Value)
+	if !ok || inVal == 0 {
+		refuse(refuseCode("order", "input %d must carry an explicit, nonzero amount of this asset", idx))
+		return
+	}
 	for i := range tx.In {
 		if i != idx && hex.EncodeToString(spent[i].Asset) == assetCommit {
 			refuse(refuseCode("order", "input %d: a fill spends the order and no other coin of the asset", i))
 			return
 		}
+	}
+	var outVal uint64
+	for i, out := range tx.Out {
+		if hex.EncodeToString(out.Asset) != assetCommit {
+			continue
+		}
+		v, ok := elements.ExplicitValueAmount(out.Value)
+		if !ok {
+			refuse(refuseCode("order", "output %d carries a blinded value of this asset", i))
+			return
+		}
+		if outVal > math.MaxUint64-v {
+			refuse(refuseCode("order", "output %d amount overflows", i))
+			return
+		}
+		outVal += v
+	}
+	if outVal != inVal {
+		refuse(refuseCode("order", "order input atoms (%d) do not match output atoms (%d) for this asset", inVal, outVal))
+		return
 	}
 	// The remainder at the order's own script stays the maker's.
 	atomsOut := map[string]uint64{}
@@ -203,6 +233,17 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 		refuse(err)
 		return
 	}
+	orderExpired := func() error {
+		if !s.now().Before(time.Unix(int64(rec.Expiry), 0)) {
+			return refuseCode("expired", "the order expired at %s; it goes home to its maker", time.Unix(int64(rec.Expiry), 0).UTC().Format(time.RFC3339))
+		}
+		return nil
+	}
+	if err := orderExpired(); err != nil {
+		s.release(held)
+		refuse(err)
+		return
+	}
 	var sent uint64
 	for _, a := range atomsOut {
 		sent += a
@@ -221,6 +262,11 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 	if err := s.mempoolGate("order-fill", signed, map[string]any{"maker": sender.AID}); err != nil {
 		s.release(held)
 		httpErr(w, 409, "%v", err)
+		return
+	}
+	if err := orderExpired(); err != nil {
+		s.release(held)
+		refuse(err)
 		return
 	}
 	if _, err := s.broadcast(signed); err != nil {

@@ -573,6 +573,14 @@ func (s *Server) decide(m *movement, c *commitment) (*verdict, *hold, error) {
 		var h *hold
 		var jerr error
 		run := func(st *store.State) error {
+			if c != nil && c.supersede && c.rec.Kind == "htlc-claim" {
+				for _, t := range st.Transfers {
+					if t.Kind == "htlc-claim" && t.ID == c.rec.ID && t.Height >= 0 {
+						jerr = refuseCode("htlc", "this HTLC was already claimed")
+						return jerr
+					}
+				}
+			}
 			if v, jerr = s.judge(st, m, in); jerr != nil {
 				return jerr
 			}
@@ -636,24 +644,58 @@ func (s *Server) pendingRecords(assetID string, now int64) map[string]bool {
 // this server, and puts back what it replaced. A record the chain has
 // confirmed meanwhile stays.
 func (s *Server) release(h *hold) {
-	if h == nil || !h.made {
+	s.releaseWithPlacements(h, nil, nil)
+}
+
+// releaseWithPlacements atomically undoes an unconfirmed approval hold and
+// restores any HTLC or gated-order placement entries modified for it in one
+// store update.
+func (s *Server) releaseWithPlacements(h *hold, prevHTLCs map[string]*store.HTLC, prevOrders map[string]*store.GatedOrder) {
+	hasHold := h != nil && h.made
+	if !hasHold && len(prevHTLCs) == 0 && len(prevOrders) == 0 {
 		return
 	}
 	err := s.st.Update(func(st *store.State) error {
-		for i := range st.Transfers {
-			t := &st.Transfers[i]
-			if t.Txid == h.txid && t.Asset == h.asset && t.Height < 0 && t.Released == 0 {
-				st.Transfers = append(st.Transfers[:i], st.Transfers[i+1:]...)
-				break
+		if hasHold {
+			removed := false
+			for i := range st.Transfers {
+				t := &st.Transfers[i]
+				if t.Txid == h.txid && t.Asset == h.asset && t.Height < 0 && t.Released == 0 {
+					st.Transfers = append(st.Transfers[:i], st.Transfers[i+1:]...)
+					removed = true
+					break
+				}
+			}
+			if removed {
+				st.Transfers = append(st.Transfers, h.replaced...)
 			}
 		}
-		st.Transfers = append(st.Transfers, h.replaced...)
+		for spk, prev := range prevHTLCs {
+			if prev == nil {
+				delete(st.HTLCs, spk)
+			} else {
+				st.HTLCs[spk] = prev
+			}
+		}
+		for spk, prev := range prevOrders {
+			if prev == nil {
+				delete(st.GatedOrders, spk)
+			} else {
+				st.GatedOrders[spk] = prev
+			}
+		}
 		return nil
 	})
 	if err != nil {
-		log.Printf("release the record of %s: %v", h.txid, err)
+		txid := ""
+		if h != nil {
+			txid = h.txid
+		}
+		log.Printf("release the record of %s: %v", txid, err)
 	}
-	h.made = false
+	if h != nil {
+		h.made = false
+	}
 }
 
 // settle gives an approval's record the id the transaction was broadcast

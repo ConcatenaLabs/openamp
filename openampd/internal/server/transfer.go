@@ -1420,13 +1420,18 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 		httpErr(w, 400, "a claim is broadcast by its buyer, who adds the secret: broadcast is refused for htlc_inputs")
 		return
 	}
-	if len(req.OrderInputs) > 0 && (len(req.Inputs) > 0 || len(req.HTLCOutputs) > 0 || len(req.HTLCInputs) > 0 ||
-		len(req.OrderOutputs) > 0) {
-		httpErr(w, 400, "a fill spends one order and nothing else of the asset: no inputs, htlc_* or order_outputs beside order_inputs")
-		return
+	if len(req.OrderInputs) > 0 {
+		if !dry && !req.Broadcast {
+			httpErr(w, 400, "an order is filled only with \"broadcast\": true: this server co-signs a fill and broadcasts it in one step")
+			return
+		}
+		if len(req.Inputs) > 0 || len(req.HTLCOutputs) > 0 || len(req.HTLCInputs) > 0 || len(req.OrderOutputs) > 0 {
+			httpErr(w, 400, "a fill spends one order and nothing else of the asset: no inputs, htlc_* or order_outputs beside order_inputs")
+			return
+		}
 	}
-	if len(req.HTLCInputs) > 0 && (len(req.Inputs) > 0 || len(req.HTLCOutputs) > 0) {
-		httpErr(w, 400, "a claim spends one HTLC and nothing else: no inputs or htlc_outputs beside htlc_inputs")
+	if len(req.HTLCInputs) > 0 && (len(req.Inputs) > 0 || len(req.HTLCOutputs) > 0 || len(req.OrderOutputs) > 0) {
+		httpErr(w, 400, "a claim spends one HTLC and nothing else: no inputs, htlc_outputs or order_outputs beside htlc_inputs")
 		return
 	}
 	senderTree, sender, asset, err := s.enclaveFor(req.SenderAID, req.Asset)
@@ -1437,25 +1442,66 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	if refuseDampCosign(w, asset) {
 		return
 	}
-	tx, err := elements.DeserializeTx(mustHexBytes(req.Tx))
+	rawTx, err := hex.DecodeString(req.Tx)
 	if err != nil {
 		httpErr(w, 400, "tx: %v", err)
 		return
 	}
-	// A plain co-sign is the sender's own request, before anything else is
-	// judged. A claim of an HTLC comes from its buyer, who alone can complete
-	// it (it needs the buyer's key and secret); a broadcast proves the sender
-	// by its input signatures and enforces its signed expiry; a check signs
-	// nothing.
-	if !dry && !req.Broadcast && len(req.HTLCInputs) == 0 && len(req.OrderInputs) == 0 {
-		if err := checkSenderSig(tx, sender, req.SenderSig); err != nil {
-			if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
-				httpErr(w, 403, "%v", pr)
+	tx, err := elements.DeserializeTx(rawTx)
+	if err != nil {
+		httpErr(w, 400, "tx: %v", err)
+		return
+	}
+	// Verify the sender's authorization for ordinary enclave spends before any
+	// prevout lookup, policy check, or log entry. A plain co-sign needs
+	// sender_sig; a broadcast needs a valid, unexpired expiry_sig. An HTLC claim
+	// comes from its buyer, who alone can complete it (it needs the buyer's key
+	// and secret); a gated order fill is broadcast under its on-chain fill
+	// covenant; a check signs nothing.
+	if !dry && len(req.HTLCInputs) == 0 && len(req.OrderInputs) == 0 {
+		if req.Broadcast {
+			if err := s.checkExpiry(tx, sender, req.ExpiresAt, req.ExpirySig); err != nil {
+				if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
+					httpErr(w, 403, "%v", pr)
+					return
+				}
+				httpErr(w, 400, "%v", err)
 				return
 			}
-			httpErr(w, 400, "%v", err)
+		} else {
+			if err := checkSenderSig(tx, sender, req.SenderSig); err != nil {
+				if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
+					httpErr(w, 403, "%v", pr)
+					return
+				}
+				httpErr(w, 400, "%v", err)
+				return
+			}
+		}
+	}
+	if len(req.HTLCInputs) == 0 && len(req.OrderInputs) == 0 && len(req.Inputs) == 0 {
+		httpErr(w, 400, "a co-sign needs at least one claimed input")
+		return
+	}
+	seenOutpoints := make(map[elements.OutPoint]bool, len(tx.In))
+	for i, in := range tx.In {
+		if seenOutpoints[in.Prevout] {
+			httpErr(w, 400, "input %d duplicates an earlier outpoint", i)
 			return
 		}
+		seenOutpoints[in.Prevout] = true
+	}
+	claimed := make(map[int]bool, len(req.Inputs))
+	for _, idx := range req.Inputs {
+		if idx < 0 || idx >= len(tx.In) {
+			httpErr(w, 400, "input %d out of range", idx)
+			return
+		}
+		if claimed[idx] {
+			httpErr(w, 400, "duplicate input %d", idx)
+			return
+		}
+		claimed[idx] = true
 	}
 	// The refusal keys on the TRANSACTION, never on the asset: a self-built
 	// transfer must be fully transparent because the policy engine cannot check
@@ -1481,13 +1527,7 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	// unclaimed input may be an enclave output of this asset (a co-sign for
 	// someone else's coins hidden in the same tx).
 	senderSpk := hex.EncodeToString(senderTree.ScriptPubKey())
-	claimed := map[int]bool{}
 	for _, idx := range req.Inputs {
-		if idx < 0 || idx >= len(tx.In) {
-			httpErr(w, 400, "input %d out of range", idx)
-			return
-		}
-		claimed[idx] = true
 		if hex.EncodeToString(spent[idx].ScriptPubKey) != senderSpk {
 			httpErr(w, 403, "input %d is not the sender's enclave output", idx)
 			return
@@ -1525,6 +1565,66 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 			httpErr(w, 403, "input %d is an unclaimed enclave output of this asset", idx)
 			return
 		}
+	}
+	if len(req.HTLCInputs) > 0 {
+		s.handleHTLCClaim(w, tx, spent, asset, sender, req.HTLCInputs, dry)
+		return
+	}
+	if len(req.OrderInputs) > 0 {
+		s.handleOrderFill(w, tx, spent, asset, sender, req.OrderInputs, dry, req.Broadcast)
+		return
+	}
+	assetCommit := hex.EncodeToString(explicitAssetCommit(asset.ID))
+	var inAtoms, outAtoms uint64
+	for _, idx := range req.Inputs {
+		// Skip claimed inputs carrying another asset so holders can still
+		// recover stray non-restricted coins mistakenly sent to their enclave.
+		if hex.EncodeToString(spent[idx].Asset) != assetCommit {
+			continue
+		}
+		v, _ := elements.ExplicitValueAmount(spent[idx].Value)
+		if inAtoms > math.MaxUint64-v {
+			httpErr(w, 400, "claimed input amounts overflow")
+			return
+		}
+		inAtoms += v
+	}
+	for i, out := range tx.Out {
+		if hex.EncodeToString(out.Asset) != assetCommit {
+			continue
+		}
+		v, _ := elements.ExplicitValueAmount(out.Value)
+		if outAtoms > math.MaxUint64-v {
+			httpErr(w, 400, "output %d amount overflows", i)
+			return
+		}
+		outAtoms += v
+	}
+	if inAtoms != outAtoms {
+		httpErr(w, 400, "claimed input atoms (%d) do not match output atoms (%d) for this asset", inAtoms, outAtoms)
+		return
+	}
+	leaf := senderTree.Leaves["transfer"].Script
+	control, _ := senderTree.ControlBlock("transfer")
+	var verifiedUserSigs map[int][]byte
+	var broadcastSighashes map[int][32]byte
+	if !dry && req.Broadcast {
+		verifiedUserSigs, broadcastSighashes, err = verifyUserSigs(tx, spent, sender, req.Inputs, req.UserSigs, leaf, s.genesis)
+		if err != nil {
+			var uerr *userSigError
+			if errors.As(err, &uerr) {
+				httpErr(w, 409, "%v", err)
+				return
+			}
+			httpErr(w, 500, "%v", err)
+			return
+		}
+	}
+	// For live requests, serialize movement and placement decisions for this
+	// asset under lockAsset through signing and broadcast.
+	if !dry {
+		unlock := s.lockAsset(asset.ID)
+		defer unlock()
 	}
 	var admitted map[string]*store.User
 	var htlcs []*store.HTLC
@@ -1567,14 +1667,6 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 			admitted[spk] = u
 		}
 	}
-	if len(req.HTLCInputs) > 0 {
-		s.handleHTLCClaim(w, tx, spent, asset, sender, req.HTLCInputs, dry)
-		return
-	}
-	if len(req.OrderInputs) > 0 {
-		s.handleOrderFill(w, tx, spent, asset, sender, req.OrderInputs, dry, req.Broadcast)
-		return
-	}
 	atomsOut := map[string]uint64{}
 	cosignTxid := tx.TxID()
 	move := &movement{asset: asset, sender: sender, tx: tx, admitted: admitted, txid: cosignTxid, atomsOut: atomsOut}
@@ -1601,27 +1693,11 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	// The approval is recorded in the store update that judges it, before
 	// anything is signed, and the asset's decisions run one at a time until
 	// this one's signature is out or its record is taken back.
-	unlock := s.lockAsset(asset.ID)
-	defer unlock()
 	_, held, err := s.approve(move, &commitment{rec: store.TransferRecord{Txid: cosignTxid, Inputs: txInputs(tx)}})
 	if err != nil {
 		refused(err)
 		return
 	}
-	if req.Broadcast {
-		if err := s.checkExpiry(tx, sender, req.ExpiresAt, req.ExpirySig); err != nil {
-			s.release(held)
-			if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
-				logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
-				httpErr(w, 403, "%v", pr)
-				return
-			}
-			httpErr(w, 400, "%v", err)
-			return
-		}
-	}
-	leaf := senderTree.Leaves["transfer"].Script
-	control, _ := senderTree.ControlBlock("transfer")
 	type sigOut struct {
 		Input     int    `json:"input"`
 		Sighash   string `json:"sighash"`
@@ -1636,11 +1712,28 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 		sent += a
 	}
 	for _, idx := range req.Inputs {
-		sh, err := elements.TaprootSighash(tx, spent, elements.SighashDefault, s.genesis, idx, leaf)
-		if err != nil {
-			s.release(held)
-			httpErr(w, 500, "sighash: %v", err)
-			return
+		if req.Broadcast {
+			if err := s.checkExpiryTime(req.ExpiresAt); err != nil {
+				s.release(held)
+				if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
+					logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
+					httpErr(w, 403, "%v", pr)
+					return
+				}
+				httpErr(w, 400, "%v", err)
+				return
+			}
+		}
+		var sh [32]byte
+		if req.Broadcast {
+			sh = broadcastSighashes[idx]
+		} else {
+			sh, err = elements.TaprootSighash(tx, spent, elements.SighashDefault, s.genesis, idx, leaf)
+			if err != nil {
+				s.release(held)
+				httpErr(w, 500, "sighash: %v", err)
+				return
+			}
 		}
 		sig, err := s.signer.SignPolicy(asset.ID, sh, PolicyContext{
 			Action: "transfer", AID: sender.AID, TxID: cosignTxid, InputIndex: idx,
@@ -1656,55 +1749,93 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 			Leaf: hex.EncodeToString(leaf), Control: hex.EncodeToString(control),
 		})
 	}
+	storePlacements := func(txid string) (map[string]*store.HTLC, map[string]*store.GatedOrder, error) {
+		if len(htlcs) == 0 && len(orders) == 0 {
+			return nil, nil, nil
+		}
+		var prevHTLCs map[string]*store.HTLC
+		var prevOrders map[string]*store.GatedOrder
+		err := s.st.Update(func(st *store.State) error {
+			if len(htlcs) > 0 {
+				prevHTLCs = make(map[string]*store.HTLC, len(htlcs))
+				for _, e := range htlcs {
+					if _, recorded := prevHTLCs[e.SPK]; !recorded {
+						prevHTLCs[e.SPK] = st.HTLCs[e.SPK]
+					}
+					e.LockTxid = txid
+					st.HTLCs[e.SPK] = e
+				}
+			}
+			if len(orders) > 0 {
+				prevOrders = make(map[string]*store.GatedOrder, len(orders))
+				for _, o := range orders {
+					if _, recorded := prevOrders[o.SPK]; !recorded {
+						prevOrders[o.SPK] = st.GatedOrders[o.SPK]
+					}
+					o.LockTxid = txid
+					st.GatedOrders[o.SPK] = o
+				}
+			}
+			return nil
+		})
+		return prevHTLCs, prevOrders, err
+	}
+	logPlacements := func(txid string) {
+		for _, e := range htlcs {
+			s.st.AppendLog("htlc-lock", map[string]any{"txid": txid, "vout": e.Vout, "seller": e.SellerAID,
+				"buyer": e.BuyerAID, "asset": asset.ID, "atoms": e.Value, "hash": e.Hash, "t_seq": e.TSeq})
+		}
+		for _, o := range orders {
+			s.st.AppendLog("order-place", map[string]any{"txid": txid, "vout": o.Vout, "maker": o.MakerAID,
+				"asset": asset.ID, "expiry": o.Expiry, "order": o.SPK})
+		}
+	}
 	rawTxid := cosignTxid
 	if req.Broadcast {
-		txid, err := s.completeAndBroadcast(tx, spent, sender, policySigs, req.UserSigs, leaf, control)
+		// Persist placement metadata atomically before submission so an
+		// unanswered broadcast or crash never leaves on-chain HTLCs or orders
+		// unknown to this server; roll them back together with the approval on
+		// any definite rejection or persistence failure.
+		prevHTLCs, prevOrders, err := storePlacements(cosignTxid)
 		if err != nil {
+			s.releaseWithPlacements(held, prevHTLCs, prevOrders)
+			httpErr(w, 500, "record placements: %v", err)
+			return
+		}
+		txid, err := s.completeAndBroadcast(tx, sender, policySigs, verifiedUserSigs, leaf, control, req.ExpiresAt)
+		if err != nil {
+			if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
+				s.releaseWithPlacements(held, prevHTLCs, prevOrders)
+				logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
+				httpErr(w, 403, "%v", pr)
+				return
+			}
 			// The policy signature goes to the caller only inside a broadcast
 			// transaction. Unless the node may have taken it without
 			// answering, nothing left this server and the approval is undone.
 			if !broadcastUnanswered(err) {
-				s.release(held)
+				s.releaseWithPlacements(held, prevHTLCs, prevOrders)
 			}
 			httpErr(w, 409, "%v", err)
 			return
 		}
 		rawTxid = txid
+		if rawTxid != cosignTxid && (len(htlcs) > 0 || len(orders) > 0) {
+			if _, _, err := storePlacements(rawTxid); err != nil {
+				httpErr(w, 500, "record placements: %v", err)
+				return
+			}
+		}
+	} else {
+		if prevHTLCs, prevOrders, err := storePlacements(rawTxid); err != nil {
+			s.releaseWithPlacements(held, prevHTLCs, prevOrders)
+			httpErr(w, 500, "record placements: %v", err)
+			return
+		}
 	}
 	s.settle(held, rawTxid)
 	s.st.AppendLog("cosign", map[string]any{"txid": rawTxid, "sender": sender.AID, "asset": asset.ID, "atoms": sent})
-	if len(htlcs) > 0 {
-		if err := s.st.Update(func(st *store.State) error {
-			for _, e := range htlcs {
-				e.LockTxid = rawTxid
-				st.HTLCs[e.SPK] = e
-			}
-			return nil
-		}); err != nil {
-			httpErr(w, 500, "record the HTLCs: %v", err)
-			return
-		}
-		for _, e := range htlcs {
-			s.st.AppendLog("htlc-lock", map[string]any{"txid": rawTxid, "vout": e.Vout, "seller": e.SellerAID,
-				"buyer": e.BuyerAID, "asset": asset.ID, "atoms": e.Value, "hash": e.Hash, "t_seq": e.TSeq})
-		}
-	}
-	if len(orders) > 0 {
-		if err := s.st.Update(func(st *store.State) error {
-			for _, o := range orders {
-				o.LockTxid = rawTxid
-				st.GatedOrders[o.SPK] = o
-			}
-			return nil
-		}); err != nil {
-			httpErr(w, 500, "record the orders: %v", err)
-			return
-		}
-		for _, o := range orders {
-			s.st.AppendLog("order-place", map[string]any{"txid": rawTxid, "vout": o.Vout, "maker": o.MakerAID,
-				"asset": asset.ID, "expiry": o.Expiry, "order": o.SPK})
-		}
-	}
+	logPlacements(rawTxid)
 	if req.Broadcast {
 		httpJSON(w, map[string]any{"txid": rawTxid})
 		return
