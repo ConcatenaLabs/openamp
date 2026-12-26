@@ -159,7 +159,7 @@ class EligibilityE2E(BitcoinTestFramework):
         for who in ("alice", "carol", "dave"):
             self.api("POST", "/v1/issuer/categories", {"aid": aids[who], "categories": ["kyc:eu"]}, token=ISSUER_TOKEN)
         self.api("POST", "/v1/issuer/rules", {"asset": asset, "rules": {
-            "allowed_categories": ["kyc:eu"], "holder_cap": 3}}, token=ISSUER_TOKEN)
+            "allowed_categories": ["kyc:eu"], "holder_cap": 2}}, token=ISSUER_TOKEN)
         self.rec("issued", {"asset": asset, "aids": aids})
 
         # 1. bob lacks the category: refused, with the contract's domain as the way forward.
@@ -191,8 +191,9 @@ class EligibilityE2E(BitcoinTestFramework):
         self.wait_height(self.nodes[0].getblockcount())
         self.rec("bob_settled", {"eligibility": e, "txid": body["txid"]})
 
-        # 4. The holder cap, read from the chain: alice, bob and the issuer (which
-        #    took the fee conversion's slice) hold, so carol would be a fourth.
+        # 4. The holder cap, read from the chain: alice and bob hold (the
+        #    issuer's fee-conversion slice does not count against the investor
+        #    cap), so carol would be a third.
         e = self.eligibility(asset, aid=aids["carol"], atoms=1)
         assert not e["eligible"] and e["code"] == "holder_cap", e
         e2 = self.eligibility(asset, aid=aids["bob"], atoms=1)

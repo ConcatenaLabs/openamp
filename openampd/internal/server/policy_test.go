@@ -474,11 +474,16 @@ func TestAnApprovalThatIsNeverSignedIsTakenBack(t *testing.T) {
 // completion request for it.
 func (f *policyFixture) hosted(t *testing.T, holder *store.User, to *store.User, atoms uint64) (string, map[string]any) {
 	t.Helper()
+	return f.hostedMode(t, holder, to, atoms, "sponsor")
+}
+
+func (f *policyFixture) hostedMode(t *testing.T, holder *store.User, to *store.User, atoms uint64, feeMode string) (string, map[string]any) {
+	t.Helper()
 	code, resp, body := callBuild(t, f.s, map[string]any{
-		"asset": f.asset.ID, "sender_aid": holder.AID, "recipient_aid": to.AID, "atoms": atoms, "fee_mode": "sponsor",
+		"asset": f.asset.ID, "sender_aid": holder.AID, "recipient_aid": to.AID, "atoms": atoms, "fee_mode": feeMode,
 	})
 	if code != 200 {
-		t.Fatalf("build: %d %s", code, body)
+		t.Fatalf("build (%s): %d %s", feeMode, code, body)
 	}
 	testKeysMu.Lock()
 	priv := testKeys[holder.Pubkeys[0]]
@@ -624,4 +629,73 @@ func TestAHostedBuildIsJudgedByTheRulesAtCompletion(t *testing.T) {
 	f.setRules(t, store.Rules{LockinUntilHeight: 900})
 	code, body := callComplete(t, f.s, id, done)
 	wantCode(t, "a build completed after a lock-in was set", code, body, 403, "locked in until height 900")
+}
+
+// The issuer's fee-conversion slice (or an existing issuer balance) does not
+// consume a slot of the global holder cap: a convert-mode transfer at the cap
+// succeeds, while a third distinct investor is refused.
+func TestHolderCapExemptsIssuerOnConvertTransfer(t *testing.T) {
+	f := newPolicyFixture(t, store.Rules{HolderCap: 2, AllowedCategories: []string{"kyc:eu"}})
+	alice := regUser(t, f.st, []string{"kyc:eu"})
+	bob := regUser(t, f.st, []string{"kyc:eu"})
+	carol := regUser(t, f.st, []string{"kyc:eu"})
+	f.fund(t, alice, 1000)
+
+	// Hosted convert-mode transfer pays bob AND a fee-conversion slice to the
+	// issuer enclave. With holder_cap=2, only alice and bob count as investors.
+	id, done := f.hostedMode(t, alice, bob, 100, "convert")
+	code, body := callComplete(t, f.s, id, done)
+	wantCode(t, "convert-mode transfer filling holder_cap=2", code, body, 200, "txid")
+	recs := f.records(t)
+	if len(recs) != 1 || recs[0].Recipients[f.issuer.AID] == 0 {
+		t.Fatalf("expected positive issuer fee-conversion slice in transfer record: %+v", recs)
+	}
+
+	// The issuer holding confirmed coins on-chain still does not take a cap slot,
+	// while a third investor (carol) exceeds the cap of 2.
+	f.fund(t, f.issuer, 50)
+	mustEligible(t, f.s, map[string]string{"asset": f.asset.ID, "aid": bob.AID})
+	mustEligible(t, f.s, map[string]string{"asset": f.asset.ID, "aid": f.issuer.AID})
+	mustRefuse(t, f.s, map[string]string{"asset": f.asset.ID, "aid": carol.AID}, "holder_cap")
+
+	// Direct cosign paying a new investor plus the issuer still refuses carol.
+	coins := f.fund(t, alice, 100)
+	code, body = callCosign(t, f.s, f.pay(t, coins[0], 100, alice, 10, carol, f.issuer), f.asset, alice.AID, []int{0})
+	wantCode(t, "third investor exceeds holder_cap=2", code, body, 403, "holder cap 2 would be exceeded")
+}
+
+// Per-category holder caps also exempt the issuer even when the issuer carries
+// the capped category and holds confirmed, in-flight, or incoming coins.
+func TestCategoryHolderCapExemptsIssuer(t *testing.T) {
+	f := newPolicyFixture(t, store.Rules{HolderCapsByCategory: map[string]int{"j:DE:ret": 2}})
+	if err := f.st.Update(func(st *store.State) error {
+		st.Users[f.issuer.AID].Categories = []string{"j:DE:ret"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	alice := regUser(t, f.st, []string{"j:DE:ret"})
+	bob := regUser(t, f.st, []string{"j:DE:ret"})
+	carol := regUser(t, f.st, []string{"j:DE:ret"})
+	f.fund(t, f.issuer, 50)
+	f.fund(t, alice, 1000)
+
+	// Convert-mode transfer to bob pays bob and the issuer (both carrying j:DE:ret).
+	// Alice + bob = 2 investors; the issuer does not count toward the category cap.
+	id, done := f.hostedMode(t, alice, bob, 100, "convert")
+	code, body := callComplete(t, f.s, id, done)
+	wantCode(t, "convert-mode transfer filling category cap=2", code, body, 200, "txid")
+	recs := f.records(t)
+	if len(recs) != 1 || recs[0].Recipients[f.issuer.AID] == 0 {
+		t.Fatalf("expected positive issuer fee-conversion slice in transfer record: %+v", recs)
+	}
+
+	// Existing bob and exempt issuer remain eligible; carol is refused via
+	// eligibility and direct cosign.
+	mustEligible(t, f.s, map[string]string{"asset": f.asset.ID, "aid": bob.AID})
+	mustEligible(t, f.s, map[string]string{"asset": f.asset.ID, "aid": f.issuer.AID})
+	mustRefuse(t, f.s, map[string]string{"asset": f.asset.ID, "aid": carol.AID}, "holder_cap")
+	coins := f.fund(t, alice, 100)
+	code, body = callCosign(t, f.s, f.pay(t, coins[0], 100, alice, 10, carol, f.issuer), f.asset, alice.AID, []int{0})
+	wantCode(t, "third j:DE:ret investor exceeds category cap=2", code, body, 403, "holder cap for category j:DE:ret")
 }
