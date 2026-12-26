@@ -2,12 +2,15 @@ package server
 
 import (
 	"encoding/hex"
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ConcatenaLabs/openamp/openampd/internal/elements"
+	"github.com/ConcatenaLabs/openamp/openampd/internal/rpc"
 	"github.com/ConcatenaLabs/openamp/openampd/internal/store"
 )
 
@@ -53,11 +56,41 @@ func TestGatedOrderPlacement(t *testing.T) {
 	}
 }
 
+func attachStubMempoolNode(t *testing.T, f *htlcFixture) {
+	t.Helper()
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var res any
+		switch req.Method {
+		case "testmempoolaccept":
+			res = []map[string]any{{"allowed": true}}
+		case "sendrawtransaction":
+			res = "broadcast-ok"
+		case "getblockchaininfo":
+			res = map[string]any{"mediantime": f.now.Unix()}
+		default:
+			res = map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": res})
+	}))
+	t.Cleanup(nodeSrv.Close)
+	cli, err := rpc.New(nodeSrv.URL, "u:p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.node = cli
+	f.s.wallet = cli
+}
+
 // A fill: only with the broadcast, only the maker's order, never at or after
 // the expiry, and judged by every rule with the maker as sender.
 func TestGatedOrderFill(t *testing.T) {
 	f := newHTLCFixture(t, store.Rules{AllowedCategories: []string{"kyc:eu"}})
 	f.s.signer = stubPolicySigner{}
+	attachStubMempoolNode(t, f)
 	expiry := uint32(f.now.Add(24 * time.Hour).Unix())
 	orderSpk := f.orderSpk(t, f.seller, expiry)
 	rec := &store.GatedOrder{SPK: hex.EncodeToString(orderSpk), Asset: f.asset.ID, MakerAID: f.seller.AID,
@@ -96,5 +129,73 @@ func TestGatedOrderFill(t *testing.T) {
 	f.now = time.Unix(int64(expiry), 0)
 	if code, body := call(fillTx(buyerSpk), f.seller, true, false); code != 403 || !strings.Contains(body, "expired") {
 		t.Fatalf("a fill at the expiry: %d %s", code, body)
+	}
+}
+
+// A broadcast gated-order fill records its inputs with no wall-clock Expires so
+// it keeps counting toward velocity until confirmed or released by another
+// spend of one of its inputs.
+func TestGatedOrderFillRecordsInputsWithoutExpiry(t *testing.T) {
+	f := newHTLCFixture(t, store.Rules{AllowedCategories: []string{"kyc:eu"}})
+	f.s.signer = stubPolicySigner{}
+	attachStubMempoolNode(t, f)
+	expiry := uint32(f.now.Add(24 * time.Hour).Unix())
+	orderSpk := f.orderSpk(t, f.seller, expiry)
+	rec := &store.GatedOrder{SPK: hex.EncodeToString(orderSpk), Asset: f.asset.ID, MakerAID: f.seller.AID,
+		Fill: hex.EncodeToString(testFill), Expiry: expiry}
+	if err := f.st.Update(func(x *store.State) error { x.GatedOrders[rec.SPK] = rec; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	buyerSpk, _ := hex.DecodeString(enclaveSpk(t, f.s, f.buyer, f.asset))
+	spent := []*elements.SpentOutput{
+		{Asset: elements.ExplicitAsset(elements.MustHex32(f.asset.ID)), Value: elements.ExplicitValue(500), ScriptPubKey: orderSpk},
+		{Asset: elements.ExplicitAsset(elements.MustHex32(strings.Repeat("44", 32))), Value: elements.ExplicitValue(9000), ScriptPubKey: []byte{0x51}},
+	}
+	var h0, h1 [32]byte
+	h0[0], h1[0] = 0xaa, 0xbb
+	tx := &elements.Tx{
+		Version: 2,
+		In: []*elements.TxIn{
+			{Prevout: elements.OutPoint{Hash: h0, N: 0}, Sequence: 0xffffffff},
+			{Prevout: elements.OutPoint{Hash: h1, N: 1}, Sequence: 0xffffffff},
+		},
+		Out: []*elements.TxOut{f.out(buyerSpk, 100), f.out(orderSpk, 400)},
+	}
+	w := httptest.NewRecorder()
+	f.s.handleOrderFill(w, tx, spent, f.asset, f.seller, []orderInput{{Input: 0}}, false, true)
+	if w.Code != 200 {
+		t.Fatalf("broadcast fill failed: %d %s", w.Code, w.Body.String())
+	}
+	var got *store.TransferRecord
+	f.st.View(func(x *store.State) {
+		for i := range x.Transfers {
+			if x.Transfers[i].Txid == tx.TxID() {
+				cp := x.Transfers[i]
+				got = &cp
+				break
+			}
+		}
+	})
+	if got == nil {
+		t.Fatalf("missing TransferRecord for tx %s", tx.TxID())
+	}
+	if got.Kind != "order-fill" {
+		t.Fatalf("Kind = %q, want order-fill", got.Kind)
+	}
+	if got.Expires != 0 {
+		t.Fatalf("Expires = %d, want 0", got.Expires)
+	}
+	wantInputs := txInputs(tx)
+	if len(got.Inputs) != len(wantInputs) || got.Inputs[0] != wantInputs[0] || got.Inputs[1] != wantInputs[1] {
+		t.Fatalf("Inputs = %v, want %v", got.Inputs, wantInputs)
+	}
+	farFuture := f.now.Add(365 * 24 * time.Hour).Unix()
+	if !got.Pending(farFuture) || !velocityCounts(*got, 500, 100, farFuture) {
+		t.Fatalf("order-fill record stopped counting over time: %+v", got)
+	}
+	// Spending one of its recorded inputs in another transaction releases it.
+	followRecord(got, -1, nil, map[string]blockSpend{wantInputs[0]: {txid: "other", height: 501}})
+	if got.Released != 501 || got.Pending(farFuture) || velocityCounts(*got, 501, 100, farFuture) {
+		t.Fatalf("order-fill record not released by conflicting input spend: %+v", got)
 	}
 }

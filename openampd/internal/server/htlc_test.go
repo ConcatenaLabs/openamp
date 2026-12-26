@@ -432,7 +432,7 @@ func TestAReleaseFollowsTheChainBack(t *testing.T) {
 	}
 }
 
-func TestVelocityCountsUnconfirmedUntilExpiry(t *testing.T) {
+func TestVelocityCountsUnconfirmedWithoutWallClockExpiry(t *testing.T) {
 	now := int64(1_800_000_000)
 	for _, c := range []struct {
 		rec  store.TransferRecord
@@ -442,12 +442,29 @@ func TestVelocityCountsUnconfirmedUntilExpiry(t *testing.T) {
 		{store.TransferRecord{Height: 400}, false},
 		{store.TransferRecord{Height: -1, Inputs: []string{"aa:0"}, Expires: now - 1}, true},
 		{store.TransferRecord{Height: -1, Expires: now + 1}, true},
-		{store.TransferRecord{Height: -1, Expires: now}, false},
+		{store.TransferRecord{Height: -1, Expires: now - 1}, true},
 		{store.TransferRecord{Height: -1}, true},
+		{store.TransferRecord{Height: -1, Released: 499}, false},
 	} {
 		if got := velocityCounts(c.rec, 500, 100, now); got != c.want {
-			t.Fatalf("%+v: counts %v, want %v", c.rec, got, c.want)
+			t.Fatalf("%+v: velocityCounts %v, want %v", c.rec, got, c.want)
 		}
+		if c.rec.Height < 0 {
+			if got := c.rec.Pending(now); got != c.want {
+				t.Fatalf("%+v: Pending %v, want %v", c.rec, got, c.want)
+			}
+		}
+	}
+
+	// Legacy records written before inputs were kept must not be given a
+	// wall-clock Expires by followRecord; they keep counting while unconfirmed.
+	legacy := store.TransferRecord{Txid: "legacy", Atoms: 100, Height: -1}
+	followRecord(&legacy, -1, nil, nil)
+	if legacy.Expires != 0 {
+		t.Fatalf("followRecord stamped Expires=%d on legacy record, want 0", legacy.Expires)
+	}
+	if !legacy.Pending(now) || !velocityCounts(legacy, 500, 100, now) {
+		t.Fatalf("legacy unconfirmed record stopped counting: %+v", legacy)
 	}
 }
 
