@@ -429,12 +429,18 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 			return nil, err
 		}
 		balances := in.view.balances
+		// Holder caps count investors: the issuer is exempt (its enclave receives
+		// fee-conversion slices and redemptions), matching the category checks.
 		if rules.HolderCap > 0 {
 			holders := map[string]bool{}
 			for _, set := range []map[string]uint64{balances, fl.arriving, recipients} {
 				for aid, atoms := range set {
 					if atoms > 0 {
-						holders[aid] = true
+						canon := groups.of(aid)
+						if issuerAID != "" && canon == issuerAID {
+							continue
+						}
+						holders[canon] = true
 					}
 				}
 			}
@@ -448,10 +454,11 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 		// registry; a distinct nonzero holder (existing, on its way or incoming)
 		// carrying the exact category token counts once against that category's cap.
 		if len(rules.HolderCapsByCategory) > 0 {
-			for _, set := range []map[string]uint64{balances, fl.arriving} {
+			for _, set := range []map[string]uint64{balances, fl.arriving, recipients} {
 				for aid := range set {
-					if _, known := categories[aid]; !known {
-						categories[aid] = groups.categories(st, aid)
+					canon := groups.of(aid)
+					if _, known := categories[canon]; !known {
+						categories[canon] = groups.categories(st, canon)
 					}
 				}
 			}
@@ -463,8 +470,14 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 				holders := map[string]bool{}
 				for _, set := range []map[string]uint64{balances, fl.arriving, recipients} {
 					for aid, atoms := range set {
-						if atoms > 0 && slices.Contains(categories[aid], cat) {
-							holders[aid] = true
+						if atoms > 0 {
+							canon := groups.of(aid)
+							if issuerAID != "" && canon == issuerAID {
+								continue
+							}
+							if slices.Contains(categories[canon], cat) {
+								holders[canon] = true
+							}
 						}
 					}
 				}
