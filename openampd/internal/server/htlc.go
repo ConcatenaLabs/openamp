@@ -46,13 +46,11 @@ type htlcInput struct {
 	Input int `json:"input"`
 }
 
-// now is the later of this server's clock and the chain's median time past:
-// a deadline has passed when either says so.
+// now is the later of this server's clock (sampled again after the RPC so a
+// slow node call cannot return a stale wall-clock reading) and the chain's
+// median time past: a deadline has passed when either says so.
 func (s *Server) now() time.Time {
-	t := time.Now()
-	if s.clock != nil {
-		t = s.clock()
-	}
+	t := s.wallClock()
 	if s.node != nil {
 		var info struct {
 			MedianTime int64 `json:"mediantime"`
@@ -61,6 +59,9 @@ func (s *Server) now() time.Time {
 			if m := time.Unix(info.MedianTime, 0); m.After(t) {
 				t = m
 			}
+		}
+		if after := s.wallClock(); after.After(t) {
+			t = after
 		}
 	}
 	return t
@@ -256,6 +257,12 @@ func (s *Server) htlcClaim(tx *elements.Tx, spent []*elements.SpentOutput, asset
 		}
 	}
 	assetCommit := hex.EncodeToString(explicitAssetCommit(asset.ID))
+	if hex.EncodeToString(spent[idx].Asset) != assetCommit {
+		return nil, nil, 0, refuseCode("htlc", "input %d does not carry this asset", idx)
+	}
+	if inVal, ok := elements.ExplicitValueAmount(spent[idx].Value); !ok || inVal != rec.Value {
+		return nil, nil, 0, refuseCode("htlc", "input %d does not carry the HTLC's exact amount", idx)
+	}
 	buyerSpk := hex.EncodeToString(buyerTree.ScriptPubKey())
 	paid := 0
 	for i, out := range tx.Out {
@@ -331,15 +338,25 @@ func (s *Server) handleHTLCClaim(w http.ResponseWriter, tx *elements.Tx, spent [
 		refused(err)
 		return
 	}
+	cutoff := time.Unix(int64(rec.TSeq), 0).Add(-claimCutoff)
+	if !s.now().Before(cutoff) {
+		s.release(held)
+		refused(refuseCode("claim_cutoff", "the claim cut-off has passed (%s); the HTLC goes home to its seller at t_seq", cutoff.UTC().Format(time.RFC3339)))
+		return
+	}
 	sig, err := s.signer.SignPolicy(asset.ID, sh, PolicyContext{Action: "htlc-claim", AID: sender.AID, TxID: txid, InputIndex: idx})
 	if err != nil {
 		s.release(held)
 		httpErr(w, 500, "%v", err)
 		return
 	}
+	if !s.now().Before(cutoff) {
+		s.release(held)
+		refused(refuseCode("claim_cutoff", "the claim cut-off has passed (%s); the HTLC goes home to its seller at t_seq", cutoff.UTC().Format(time.RFC3339)))
+		return
+	}
 	s.st.AppendLog("htlc-claim", map[string]any{"txid": txid, "seller": rec.SellerAID, "buyer": rec.BuyerAID,
 		"asset": asset.ID, "atoms": rec.Value, "htlc": rec.SPK})
-	cutoff := time.Unix(int64(rec.TSeq), 0).Add(-claimCutoff)
 	httpJSON(w, map[string]any{
 		"sigs": []map[string]any{{
 			"input": idx, "sighash": hex.EncodeToString(sh[:]), "policy_sig": hex.EncodeToString(sig),
