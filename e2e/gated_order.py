@@ -43,14 +43,18 @@ sys.dont_write_bytecode = True
 
 import swap_htlc as base  # noqa: E402
 from swap_htlc import (  # noqa: E402
-    FEE, HOUR, ISSUER_TOKEN, NONFINAL, NUMS, REPO, control, fill_leaf, htlc_tap, sender_sig, sized,
+    FEE, HOUR, ISSUER_TOKEN, NONFINAL, NUMS, REPO, control, fill_leaf, htlc_tap, new_issuance,
+    sender_sig, sized,
 )
 from test_framework.key import compute_xonly_pubkey, generate_privkey, sign_schnorr  # noqa: E402
-from test_framework.messages import CTransaction, CTxIn, CTxOut, CTxOutAsset, CTxOutValue, sha256, tx_from_hex  # noqa: E402
+from test_framework.messages import (  # noqa: E402
+    CTransaction, CTxIn, CTxOut, CTxOutAsset, CTxOutValue, sha256, tx_from_hex,
+)
 from test_framework.script import (  # noqa: E402
     CScript, OP_0, OP_1, OP_CHECKLOCKTIMEVERIFY, OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_DROP, OP_EQUAL,
-    OP_EQUALVERIFY, OP_INSPECTINPUTVALUE, OP_INSPECTOUTPUTASSET, OP_INSPECTOUTPUTSCRIPTPUBKEY,
-    OP_INSPECTOUTPUTVALUE, OP_PUSHCURRENTINPUTINDEX, OP_RETURN, taproot_construct,
+    OP_EQUALVERIFY, OP_INSPECTINPUTISSUANCE, OP_INSPECTINPUTVALUE, OP_INSPECTOUTPUTASSET,
+    OP_INSPECTOUTPUTSCRIPTPUBKEY, OP_INSPECTOUTPUTVALUE, OP_PUSHCURRENTINPUTINDEX, OP_RETURN,
+    taproot_construct,
 )
 
 ORDER = 500
@@ -63,6 +67,7 @@ def gated_tap(policy_x, fill, issuer_x, expiry, maker_prog, asset):
     leaves = [("fill", CScript(bytes(CScript([policy_x, OP_CHECKSIGVERIFY])) + fill)),
               ("refund", CScript([expiry, OP_CHECKLOCKTIMEVERIFY, OP_DROP,
                                   OP_PUSHCURRENTINPUTINDEX, OP_0, OP_EQUALVERIFY,
+                                  OP_PUSHCURRENTINPUTINDEX, OP_INSPECTINPUTISSUANCE, OP_0, OP_EQUALVERIFY,
                                   OP_0, OP_INSPECTOUTPUTSCRIPTPUBKEY, OP_1, OP_EQUALVERIFY, maker_prog, OP_EQUALVERIFY,
                                   OP_0, OP_INSPECTOUTPUTASSET, OP_1, OP_EQUALVERIFY, asset, OP_EQUALVERIFY,
                                   OP_0, OP_INSPECTOUTPUTVALUE, OP_1, OP_EQUALVERIFY,
@@ -238,6 +243,11 @@ class GatedOrderE2E(base.SwapHTLCE2E):
                     "Script failed an OP_EQUALVERIFY operation")
         self.refuse("order refund at input 1", self.refund_tx([REM], [CTxOut(CTxOutValue(0), CScript([OP_RETURN]), CTxOutAsset(b"\x01" + self.BTC)), homeout], order, expiry, fee_first=True),
                     "Script failed an OP_EQUALVERIFY operation")
+        order_iss, order_issued_asset = new_issuance(REM[0], b"\x11" * 32, 1000)
+        iss_tx = self.refund_tx([REM], [homeout, self.asset_out(self.spk(), 1000, order_issued_asset)],
+                                order, expiry, input0_issuance=order_iss)
+        self.refuse("order refund carrying an input issuance", iss_tx,
+                    "Script failed an OP_EQUALVERIFY operation")
 
         # -- 6. the collision matrix ------------------------------------------------------
         matrix = []
@@ -278,7 +288,7 @@ class GatedOrderE2E(base.SwapHTLCE2E):
         assert bytes(rt.vout[0].scriptPubKey) == enclave["seller"] and rt.vout[0].nValue.getAmount() == ORDER - 100
         self.rec("refund", {"txid": txid, "vsize": node.getrawtransaction(txid, True)["vsize"]})
 
-    def refund_tx(self, coins, outs, tap, locktime, fee_first=False):
+    def refund_tx(self, coins, outs, tap, locktime, fee_first=False, input0_issuance=None):
         ins_w = [(c, [bytes(tap.leaves["refund"].script), control(tap, "refund")]) for c in coins]
         fc = self.fee_coin()
         ins_w = ([(fc, None)] + ins_w) if fee_first else (ins_w + [(fc, None)])
@@ -286,7 +296,7 @@ class GatedOrderE2E(base.SwapHTLCE2E):
         extra = sum(o.nValue.getAmount() for o in outs if o.nAsset.vchCommitment == btc)
         outs = list(outs) + [self.btc_out(self.spk(), fc[1].nValue.getAmount() - FEE - extra),
                              CTxOut(CTxOutValue(FEE), b"", CTxOutAsset(btc))]
-        return self.spend_raw(ins_w, outs, locktime)
+        return self.spend_raw(ins_w, outs, locktime, input0_issuance=input0_issuance)
 
     def spend_with(self, ins_w, outs, locktime):
         fc = self.fee_coin()
@@ -294,11 +304,13 @@ class GatedOrderE2E(base.SwapHTLCE2E):
                              CTxOut(CTxOutValue(FEE), b"", CTxOutAsset(b"\x01" + self.BTC))]
         return self.spend_raw(list(ins_w) + [(fc, None)], outs, locktime)
 
-    def spend_raw(self, ins_w, outs, locktime):
+    def spend_raw(self, ins_w, outs, locktime, input0_issuance=None):
         tx = CTransaction()
         tx.nVersion = 2
         tx.nLockTime = locktime
         tx.vin = [CTxIn(c[0], nSequence=NONFINAL) for c, _ in ins_w]
+        if input0_issuance is not None:
+            tx.vin[0].assetIssuance = input0_issuance
         tx.vout = list(outs)
         tx = sized(tx_from_hex(self.w.signrawtransactionwithwallet(sized(tx).serialize().hex())["hex"]))
         for i, (_, w) in enumerate(ins_w):

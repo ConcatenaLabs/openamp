@@ -69,9 +69,17 @@ func (s *Server) now() time.Time {
 
 // htlcTree rebuilds an HTLC from its terms and the asset's record.
 func (s *Server) htlcTree(asset *store.Asset, seller, buyer *store.User, hash [32]byte, tSeq uint32, value uint64) (*elements.TapTree, error) {
-	sellerTree, err := s.treeFor(seller, asset)
+	terms, err := s.htlcTerms(asset, seller, buyer, hash, tSeq, value)
 	if err != nil {
 		return nil, err
+	}
+	return elements.SwapHTLCTree(terms)
+}
+
+func (s *Server) htlcTerms(asset *store.Asset, seller, buyer *store.User, hash [32]byte, tSeq uint32, value uint64) (elements.SwapHTLCTerms, error) {
+	sellerTree, err := s.treeFor(seller, asset)
+	if err != nil {
+		return elements.SwapHTLCTerms{}, err
 	}
 	var assetID [32]byte
 	copy(assetID[:], explicitAssetCommit(asset.ID)[1:])
@@ -88,7 +96,32 @@ func (s *Server) htlcTree(asset *store.Asset, seller, buyer *store.User, hash [3
 		x := elements.MustHex32(asset.IssuerPub)
 		terms.IssuerX = &x
 	}
-	return elements.SwapHTLCTree(terms)
+	return terms, nil
+}
+
+// htlcTreeForSPK rebuilds an already-recorded HTLC for claim co-signing,
+// accepting either the current guarded tree or a pre-upgrade legacy tree whose
+// scriptPubKey matches spk.
+func (s *Server) htlcTreeForSPK(asset *store.Asset, seller, buyer *store.User, hash [32]byte, tSeq uint32, value uint64, spk string) (*elements.TapTree, error) {
+	terms, err := s.htlcTerms(asset, seller, buyer, hash, tSeq, value)
+	if err != nil {
+		return nil, err
+	}
+	tree, err := elements.SwapHTLCTree(terms)
+	if err != nil {
+		return nil, err
+	}
+	if hex.EncodeToString(tree.ScriptPubKey()) == spk {
+		return tree, nil
+	}
+	legacy, err := elements.SwapHTLCTreeLegacy(terms)
+	if err != nil {
+		return nil, err
+	}
+	if hex.EncodeToString(legacy.ScriptPubKey()) == spk {
+		return legacy, nil
+	}
+	return nil, fmt.Errorf("HTLC %s no longer rebuilds from its record", spk)
 }
 
 func parseHash(h string) ([32]byte, error) {
@@ -235,12 +268,9 @@ func (s *Server) htlcClaim(tx *elements.Tx, spent []*elements.SpentOutput, asset
 		return nil, nil, 0, refuseCode("claim_cutoff", "the claim cut-off has passed (%s); the HTLC goes home to its seller at t_seq", cutoff.UTC().Format(time.RFC3339))
 	}
 	hash, _ := parseHash(rec.Hash)
-	tree, err := s.htlcTree(asset, sender, buyer, hash, rec.TSeq, rec.Value)
+	tree, err := s.htlcTreeForSPK(asset, sender, buyer, hash, rec.TSeq, rec.Value, spk)
 	if err != nil {
 		return nil, nil, 0, err
-	}
-	if hex.EncodeToString(tree.ScriptPubKey()) != spk {
-		return nil, nil, 0, fmt.Errorf("HTLC %s no longer rebuilds from its record", spk)
 	}
 	buyerTree, err := s.treeFor(buyer, asset)
 	if err != nil {

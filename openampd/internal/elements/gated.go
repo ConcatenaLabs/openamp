@@ -25,6 +25,7 @@ import "fmt"
 // maker's enclave:
 //
 //	OP_PUSHCURRENTINPUTINDEX OP_0 OP_EQUALVERIFY
+//	OP_PUSHCURRENTINPUTINDEX OP_INSPECTINPUTISSUANCE OP_0 OP_EQUALVERIFY
 //	OP_0 OP_INSPECTOUTPUTSCRIPTPUBKEY OP_1 OP_EQUALVERIFY <program> OP_EQUALVERIFY
 //	OP_0 OP_INSPECTOUTPUTASSET OP_1 OP_EQUALVERIFY <asset> OP_EQUALVERIFY
 //	OP_0 OP_INSPECTOUTPUTVALUE OP_1 OP_EQUALVERIFY
@@ -64,6 +65,17 @@ func GatedFillLeaf(policyX [32]byte, fill []byte) []byte {
 // GatedOrderTree builds the gated order: leaves "fill", "refund" and, with
 // clawback, "claw".
 func GatedOrderTree(t GatedOrderTerms) (*TapTree, error) {
+	return gatedOrderTree(t, true)
+}
+
+// GatedOrderTreeLegacy builds the pre-upgrade gated order without the refund
+// leaf's input-issuance guard, for refunding pre-upgrade in-flight orders.
+// Never use for new placements.
+func GatedOrderTreeLegacy(t GatedOrderTerms) (*TapTree, error) {
+	return gatedOrderTree(t, false)
+}
+
+func gatedOrderTree(t GatedOrderTerms, guardIssuance bool) (*TapTree, error) {
 	if t.Expiry < MinTimeLock {
 		return nil, fmt.Errorf("expiry %d is a height: an order's expiry is a time (>= %d)", t.Expiry, MinTimeLock)
 	}
@@ -72,6 +84,9 @@ func GatedOrderTree(t GatedOrderTerms) (*TapTree, error) {
 	}
 	refund := timeLock(t.Expiry)
 	refund = append(refund, opPushCurrentInputIndex, op0, opEqualVerify)
+	if guardIssuance {
+		refund = append(refund, opPushCurrentInputIndex, opInspectInputIssuance, op0, opEqualVerify)
+	}
 	refund = append(refund, op0, opInspectOutputScriptPub, op1, opEqualVerify)
 	refund = append(refund, pushData(t.MakerProgram[:])...)
 	refund = append(refund, opEqualVerify, op0, opInspectOutputAsset, op1, opEqualVerify)

@@ -194,6 +194,48 @@ func TestHTLCClaim(t *testing.T) {
 	wantRefusal(t, err, "claim_cutoff")
 }
 
+func TestHTLCLegacyLockRefusedButExistingLegacyClaimAllowed(t *testing.T) {
+	f := newHTLCFixture(t, store.Rules{AllowedCategories: []string{"kyc:eu"}})
+	terms, err := f.s.htlcTerms(f.asset, f.seller, f.buyer, f.hash, f.tSeq, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyTree, err := elements.SwapHTLCTreeLegacy(terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySpk := legacyTree.ScriptPubKey()
+	legacyLock := &elements.Tx{Version: 2, Out: []*elements.TxOut{f.out(legacySpk, 1000)}}
+	if _, _, err := f.s.admitHTLCOutputs(legacyLock, f.asset, f.seller, f.req()); err == nil {
+		t.Fatal("new lock using legacy unguarded HTLC SPK was admitted")
+	} else {
+		wantRefusal(t, err, "htlc")
+	}
+
+	// An already-recorded pre-upgrade HTLC can still be claimed before cutoff.
+	rec := &store.HTLC{
+		SPK: hex.EncodeToString(legacySpk), Asset: f.asset.ID,
+		SellerAID: f.seller.AID, BuyerAID: f.buyer.AID,
+		Hash: hex.EncodeToString(f.hash[:]), TSeq: f.tSeq, Value: 1000, Vout: 0,
+	}
+	if err := f.st.Update(func(x *store.State) error { x.HTLCs[rec.SPK] = rec; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	buyerSpk, _ := hex.DecodeString(enclaveSpk(t, f.s, f.buyer, f.asset))
+	spent := []*elements.SpentOutput{
+		{Asset: elements.ExplicitAsset(elements.MustHex32(f.asset.ID)), Value: elements.ExplicitValue(1000), ScriptPubKey: legacySpk},
+		{Asset: elements.ExplicitAsset(elements.MustHex32(strings.Repeat("44", 32))), Value: elements.ExplicitValue(5000), ScriptPubKey: []byte{0x51, 0x20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}},
+	}
+	tx := &elements.Tx{Version: 2, In: []*elements.TxIn{{Sequence: 0xffffffff}, {Sequence: 0xffffffff}}, Out: []*elements.TxOut{f.out(buyerSpk, 1000)}}
+	gotRec, gotTree, idx, err := f.s.htlcClaim(tx, spent, f.asset, f.seller, []htlcInput{{Input: 0}})
+	if err != nil || idx != 0 || gotRec.SPK != rec.SPK {
+		t.Fatalf("legacy pre-upgrade HTLC claim failed: rec=%+v idx=%d err=%v", gotRec, idx, err)
+	}
+	if hex.EncodeToString(gotTree.ScriptPubKey()) != rec.SPK {
+		t.Fatalf("legacy claim tree SPK mismatch")
+	}
+}
+
 // Velocity and claims. A re-claim of the same HTLC (a higher fee, after a
 // stuck claim) is the same movement as the first claim and is judged without
 // it; a claim record that is never mined stops counting at T_seq, and any

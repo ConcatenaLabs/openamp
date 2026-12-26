@@ -61,14 +61,14 @@ from test_framework.test_framework import BitcoinTestFramework  # noqa: E402
 from test_framework.authproxy import JSONRPCException  # noqa: E402
 from test_framework.key import compute_xonly_pubkey, generate_privkey, sign_schnorr  # noqa: E402
 from test_framework.messages import (  # noqa: E402
-    COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, CTxOutAsset, CTxOutValue, CTxOutWitness,
-    sha256, tx_from_hex,
+    CAssetIssuance, COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, CTxOutAsset, CTxOutValue,
+    CTxOutWitness, hash256, sha256, tx_from_hex, uint256_from_str,
 )
 from test_framework.script import (  # noqa: E402
     CScript, OP_0, OP_1, OP_CHECKLOCKTIMEVERIFY, OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_DROP, OP_DUP,
-    OP_EQUAL, OP_EQUALVERIFY, OP_INSPECTOUTPUTASSET, OP_INSPECTOUTPUTSCRIPTPUBKEY,
-    OP_INSPECTOUTPUTVALUE, OP_PUSHCURRENTINPUTINDEX, OP_RETURN, OP_SHA256, OP_SIZE, SIGHASH_DEFAULT,
-    TaprootSignatureHash, taproot_construct,
+    OP_EQUAL, OP_EQUALVERIFY, OP_INSPECTINPUTISSUANCE, OP_INSPECTOUTPUTASSET,
+    OP_INSPECTOUTPUTSCRIPTPUBKEY, OP_INSPECTOUTPUTVALUE, OP_PUSHCURRENTINPUTINDEX, OP_RETURN,
+    OP_SHA256, OP_SIZE, SIGHASH_DEFAULT, TaprootSignatureHash, taproot_construct,
 )
 
 OPENAMPD = os.environ["OPENAMPD"]
@@ -83,10 +83,60 @@ NONFINAL = 0xfffffffe
 HOUR = 3600
 
 
+_SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]
+_SHA256_IV = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+
+def _ror(x, n):
+    return ((x >> n) | (x << (32 - n))) & 0xffffffff
+
+
+def _sha256_midstate(block):
+    assert len(block) == 64
+    w = list(struct.unpack(">16I", block))
+    for i in range(16, 64):
+        s0 = _ror(w[i - 15], 7) ^ _ror(w[i - 15], 18) ^ (w[i - 15] >> 3)
+        s1 = _ror(w[i - 2], 17) ^ _ror(w[i - 2], 19) ^ (w[i - 2] >> 10)
+        w.append((w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff)
+    a, b, c, d, e, f, g, h = _SHA256_IV
+    for i in range(64):
+        s1 = _ror(e, 6) ^ _ror(e, 11) ^ _ror(e, 25)
+        ch = (e & f) ^ (~e & g)
+        t1 = (h + s1 + ch + _SHA256_K[i] + w[i]) & 0xffffffff
+        s0 = _ror(a, 2) ^ _ror(a, 13) ^ _ror(a, 22)
+        maj = (a & b) ^ (a & c) ^ (b & c)
+        t2 = (s0 + maj) & 0xffffffff
+        h, g, f, e, d, c, b, a = g, f, e, (d + t1) & 0xffffffff, c, b, a, (t1 + t2) & 0xffffffff
+    return struct.pack(">8I", *[(x + y) & 0xffffffff for x, y in zip(_SHA256_IV, [a, b, c, d, e, f, g, h])])
+
+
+def new_issuance(prevout, contract_hash, amount):
+    """Build a new-issuance CAssetIssuance and its derived asset id (internal byte order)."""
+    iss = CAssetIssuance()
+    iss.assetBlindingNonce = 0
+    iss.assetEntropy = uint256_from_str(contract_hash)
+    iss.nAmount = CTxOutValue(amount)
+    iss.nInflationKeys = CTxOutValue()
+    iss.denomination = 8
+    entropy = _sha256_midstate(hash256(prevout.serialize()) + contract_hash)
+    asset = _sha256_midstate(entropy + b"\x00" * 32)
+    return iss, asset
+
+
 def home(version, program, asset, value):
     """The way home: the coin is input 0, and output 0 pays exactly value of
     asset to the program."""
     return [OP_PUSHCURRENTINPUTINDEX, OP_0, OP_EQUALVERIFY,
+            OP_PUSHCURRENTINPUTINDEX, OP_INSPECTINPUTISSUANCE, OP_0, OP_EQUALVERIFY,
             OP_PUSHCURRENTINPUTINDEX, OP_DUP, OP_DUP,
             OP_INSPECTOUTPUTSCRIPTPUBKEY, OP_0 if version == 0 else OP_1, OP_EQUALVERIFY, program, OP_EQUALVERIFY,
             OP_INSPECTOUTPUTASSET, OP_1, OP_EQUALVERIFY, asset, OP_EQUALVERIFY,
@@ -292,7 +342,7 @@ class SwapHTLCE2E(BitcoinTestFramework):
     def sighash(self, tx, spent, i, script):
         return TaprootSignatureHash(tx, spent, SIGHASH_DEFAULT, self.genesis, i, scriptpath=True, script=script)
 
-    def with_fee(self, ins, outs, locktime=0):
+    def with_fee(self, ins, outs, locktime=0, input0_issuance=None):
         """ins: [(outpoint, txout)] in order; a wallet fee coin goes last, with its
         change and the fee after outs. Returns (tx, spent) with the fee input signed."""
         fee_op, fee_txout = self.fee_coin()
@@ -302,6 +352,8 @@ class SwapHTLCE2E(BitcoinTestFramework):
         for op, _ in ins:
             tx.vin.append(CTxIn(op, nSequence=NONFINAL))
         tx.vin.append(CTxIn(fee_op, nSequence=NONFINAL))
+        if input0_issuance is not None:
+            tx.vin[0].assetIssuance = input0_issuance
         tx.vout = list(outs)
         # The fee coin also funds whatever of the fee asset the outputs carry
         # (the pots) beyond what the other inputs bring.
@@ -310,7 +362,7 @@ class SwapHTLCE2E(BitcoinTestFramework):
         btc_out = sum(o.nValue.getAmount() for o in outs if o.nAsset.vchCommitment == btc)
         tx.vout.append(self.btc_out(self.spk(), fee_txout.nValue.getAmount() - FEE + btc_in - btc_out))
         tx.vout.append(CTxOut(CTxOutValue(FEE), b"", CTxOutAsset(b"\x01" + self.BTC)))
-        signed = self.w.signrawtransactionwithwallet(tx.serialize().hex())
+        signed = self.w.signrawtransactionwithwallet(sized(tx).serialize().hex())
         return sized(tx_from_hex(signed["hex"])), [t for _, t in ins] + [fee_txout]
 
     # -- the test --------------------------------------------------------------
@@ -564,8 +616,8 @@ class SwapHTLCE2E(BitcoinTestFramework):
                 next(pots[e] for e in P if (P[e][0].hash, P[e][0].n) == key)
             return [bytes(tap.leaves["refund"].script), control(tap, "refund")]
 
-        def refund(ins, outs):
-            tx, spent = self.with_fee(ins, outs, locktime=t_seq)
+        def refund(ins, outs, input0_issuance=None):
+            tx, spent = self.with_fee(ins, outs, locktime=t_seq, input0_issuance=input0_issuance)
             for i, (op, _) in enumerate(ins):
                 tx.wit.vtxinwit[i].scriptWitness.stack = refund_wit(op)
             return tx
@@ -600,6 +652,16 @@ class SwapHTLCE2E(BitcoinTestFramework):
         fee_out = CTxOut(CTxOutValue(FEE), b"", CTxOutAsset(b"\x01" + self.BTC))
         self.refuse("refund at input 1, home at output 1 (a stranger's fee coin at input 0)",
                     spend([(fee_c, None), (E["E1"], refund_wit(E["E1"][0]))], [fee_back(fee_c), home, fee_out]),
+                    "Script failed an OP_EQUALVERIFY operation")
+        htlc_iss, htlc_issued_asset = new_issuance(E["E1"][0], b"\x11" * 32, 1000)
+        iss_htlc = refund([E["E1"]], [home, self.asset_out(self.spk(), 1000, htlc_issued_asset)],
+                          input0_issuance=htlc_iss)
+        self.refuse("HTLC refund carrying an input issuance", iss_htlc,
+                    "Script failed an OP_EQUALVERIFY operation")
+        pot_iss, pot_issued_asset = new_issuance(P["E1"][0], b"\x22" * 32, 1000)
+        iss_pot = refund([P["E1"]], [self.btc_out(payout, POT), self.asset_out(self.spk(), 1000, pot_issued_asset)],
+                         input0_issuance=pot_iss)
+        self.refuse("pot refund carrying an input issuance", iss_pot,
                     "Script failed an OP_EQUALVERIFY operation")
 
         # -- 8. the collision matrix ----------------------------------------------------
