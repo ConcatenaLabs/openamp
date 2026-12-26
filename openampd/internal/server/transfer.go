@@ -1877,21 +1877,19 @@ func saturatingSub(a, b uint64) uint64 {
 }
 
 // velocityCounts: a confirmed record counts while its height is inside the
-// window; an unconfirmed one for as long as it is kept: the follower drops it
-// once one of its inputs is spent elsewhere, or counts the HTLC claim that was
-// mined in its place. Only a record written before inputs were kept expires
-// (Expires), or counts while unconfirmed if it has no expiry either.
-func velocityCounts(rec store.TransferRecord, height, window, now int64) bool {
+// window; an unconfirmed one counts for as long as it is kept — the follower
+// releases it once one of its inputs is spent elsewhere, or counts the HTLC
+// claim mined in its place. Legacy records written before inputs were kept
+// keep counting while unconfirmed too, because a co-signed transaction never
+// expires by wall clock.
+func velocityCounts(rec store.TransferRecord, height, window, _ int64) bool {
 	if rec.Released > 0 {
 		return false
 	}
 	if rec.Height >= 0 {
 		return rec.Height > height-window
 	}
-	if len(rec.Inputs) > 0 {
-		return true
-	}
-	return rec.Expires == 0 || now < rec.Expires
+	return true
 }
 
 // txInputs are a transaction's input outpoints as "txid:vout" (display txid).

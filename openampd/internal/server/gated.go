@@ -227,7 +227,6 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 	defer unlock()
 	_, held, err := s.approve(move, &commitment{rec: store.TransferRecord{
 		Txid: txid, Kind: "order-fill", ID: spk, Inputs: txInputs(tx),
-		Expires: time.Now().Add(pendingTTL).Unix(),
 	}})
 	if err != nil {
 		refuse(err)

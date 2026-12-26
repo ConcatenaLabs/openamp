@@ -246,8 +246,9 @@ type TransferRecord struct {
 	// in a block by another transaction, which makes this one impossible: a
 	// signature never expires, so neither does its record (#49, #65).
 	Inputs []string `json:"inputs,omitempty"`
-	// Expires (Unix seconds) applies only to an unconfirmed record written
-	// without Inputs, before they were kept: it stops counting then.
+	// Expires is retained only for JSON compatibility with older state files;
+	// unconfirmed records no longer expire by wall clock because a co-signed
+	// transaction remains valid until one of its inputs is spent elsewhere.
 	Expires int64 `json:"expires,omitempty"`
 	// Released is the height of the block whose spend made this unconfirmed
 	// record impossible (an input spent elsewhere, an HTLC refunded or
@@ -268,17 +269,12 @@ type TransferRecord struct {
 }
 
 // Pending reports whether the record's movement is approved and not yet on
-// the chain: unconfirmed, and not made impossible by another spend. A record
-// that kept its inputs stays pending until one of them is spent elsewhere,
-// since a signature never expires; one written without them stops at Expires.
-func (r *TransferRecord) Pending(now int64) bool {
-	if r.Released > 0 || r.Height >= 0 {
-		return false
-	}
-	if len(r.Inputs) > 0 {
-		return true
-	}
-	return r.Expires == 0 || now < r.Expires
+// the chain: unconfirmed, and not made impossible by another spend. Because a
+// signature never expires, an unconfirmed record stays pending until it
+// confirms or (when its inputs were recorded) is released by another spend of
+// one of its inputs.
+func (r *TransferRecord) Pending(_ int64) bool {
+	return r.Released <= 0 && r.Height < 0
 }
 
 // Outflow is what the record takes out of its sender's enclave.

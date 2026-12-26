@@ -136,11 +136,6 @@ func followRecord(rec *store.TransferRecord, forkAt int64, confirmed map[string]
 		rec.Height, rec.Released = h, 0
 	}
 	settleBySpends(rec, spends)
-	// Records written before inputs were kept get the expiry they would have
-	// had (#49).
-	if rec.Height < 0 && len(rec.Inputs) == 0 && rec.Expires == 0 {
-		rec.Expires = time.Now().Add(pendingTTL).Unix()
-	}
 }
 
 // pruneReleased drops released records once their release is deeper than any
