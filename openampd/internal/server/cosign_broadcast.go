@@ -92,22 +92,35 @@ func checkSenderSig(tx *elements.Tx, sender *store.User, sigHex string) error {
 
 // checkExpiryTime refuses a broadcast once its signed expiry has passed.
 func (s *Server) checkExpiryTime(expiresAt int64) error {
+	return s.checkExpiryTimeFor("sender", expiresAt)
+}
+
+func (s *Server) checkExpiryTimeFor(role string, expiresAt int64) error {
 	if !s.now().Before(time.Unix(expiresAt, 0)) {
-		return refuseCode("expired", "the sender's offer expired at %s", time.Unix(expiresAt, 0).UTC().Format(time.RFC3339))
+		return refuseCode("expired", "the %s's offer expired at %s", role, time.Unix(expiresAt, 0).UTC().Format(time.RFC3339))
 	}
 	return nil
 }
 
 // checkExpiry verifies the sender's signed expiry and that it has not passed.
 func (s *Server) checkExpiry(tx *elements.Tx, sender *store.User, expiresAt int64, sigHex string) error {
+	return s.checkExpiryFor(tx, sender, "sender", expiresAt, sigHex)
+}
+
+// checkExpiryFor verifies signer's Schnorr signature over ExpiryDigest(txid, expiresAt)
+// and that expiresAt has not passed.
+func (s *Server) checkExpiryFor(tx *elements.Tx, signer *store.User, role string, expiresAt int64, sigHex string) error {
 	if expiresAt <= 0 || sigHex == "" {
-		return fmt.Errorf("a broadcast needs expires_at and the sender's expiry_sig over it")
+		return fmt.Errorf("a broadcast needs expires_at and the %s's expiry_sig over it", role)
+	}
+	if signer == nil || len(signer.Pubkeys) == 0 {
+		return fmt.Errorf("cannot verify %s's expiry_sig: signer has no registered pubkey", role)
 	}
 	digest, err := ExpiryDigest(tx.TxID(), expiresAt)
 	if err != nil {
 		return err
 	}
-	pkb, err := hex.DecodeString(sender.Pubkeys[0])
+	pkb, err := hex.DecodeString(signer.Pubkeys[0])
 	if err != nil {
 		return err
 	}
@@ -121,9 +134,9 @@ func (s *Server) checkExpiry(tx *elements.Tx, sender *store.User, expiresAt int6
 	}
 	sig, err := schnorr.ParseSignature(raw)
 	if err != nil || !sig.Verify(digest[:], pk) {
-		return fmt.Errorf("expiry_sig is not the sender's signature over this transaction and expiry")
+		return fmt.Errorf("expiry_sig is not the %s's signature over this transaction and expiry", role)
 	}
-	return s.checkExpiryTime(expiresAt)
+	return s.checkExpiryTimeFor(role, expiresAt)
 }
 
 // userSigError marks a client-supplied user_sigs mismatch (surfaced as HTTP 409)

@@ -104,11 +104,11 @@ func (s *Server) admitOrderOutputs(tx *elements.Tx, asset *store.Asset, sender *
 	return admitted, recs, nil
 }
 
-// handleOrderFill judges a fill of one gated order and, unless dry, co-signs
-// its order input and broadcasts the transaction. Every other input must
-// arrive signed.
+// handleOrderFill judges a fill of one gated order and, unless dry, verifies
+// the taker's signed expiry, co-signs its order input and broadcasts the
+// transaction. Every other input must arrive signed.
 func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent []*elements.SpentOutput, asset *store.Asset,
-	sender *store.User, ins []orderInput, dry, broadcast bool) {
+	sender *store.User, ins []orderInput, dry, broadcast bool, expiresAt int64, expirySig string) {
 	refuse := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 			if !dry {
@@ -121,6 +121,10 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 	}
 	if !dry && !broadcast {
 		httpErr(w, 400, "an order is filled only with \"broadcast\": true: this server co-signs a fill and broadcasts it in one step")
+		return
+	}
+	if !dry && (expiresAt <= 0 || expirySig == "") {
+		httpErr(w, 400, "a broadcast needs expires_at and the taker's expiry_sig over it")
 		return
 	}
 	if len(ins) != 1 {
@@ -217,6 +221,17 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 		refuse(refuseCode("order", "order input atoms (%d) do not match output atoms (%d) for this asset", inVal, outVal))
 		return
 	}
+	// Resolve taker / recipient enclave eligibility before dry-run so /v1/check
+	// and broadcast agree on single-recipient and enclave-delivery rules.
+	taker, statusCode, err := s.resolveOrderFillTaker(tx, asset, sender, spk)
+	if err != nil {
+		if statusCode == 403 {
+			refuse(err)
+			return
+		}
+		httpErr(w, statusCode, "%v", err)
+		return
+	}
 	// The remainder at the order's own script stays the maker's.
 	atomsOut := map[string]uint64{}
 	txid := tx.TxID()
@@ -231,6 +246,18 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 			sent += a
 		}
 		httpJSON(w, map[string]any{"ok": true, "atoms": sent})
+		return
+	}
+	// Authenticate the taker's signed expiry BEFORE locking the asset, recording
+	// any commitment, or running policy rules (preventing free-option broadcast
+	// delays and unauthenticated policy probes). Signature verification runs
+	// inside checkExpiryFor before checking whether expires_at has passed.
+	if err := s.checkExpiryFor(tx, taker, "taker", expiresAt, expirySig); err != nil {
+		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
+			refuse(pr)
+			return
+		}
+		httpErr(w, 400, "%v", err)
 		return
 	}
 	leaf := tree.Leaves["fill"].Script
@@ -251,13 +278,13 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 		refuse(err)
 		return
 	}
-	orderExpired := func() error {
+	fillExpired := func() error {
 		if !s.now().Before(time.Unix(int64(rec.Expiry), 0)) {
 			return refuseCode("expired", "the order expired at %s; it goes home to its maker", time.Unix(int64(rec.Expiry), 0).UTC().Format(time.RFC3339))
 		}
-		return nil
+		return s.checkExpiryTimeFor("taker", expiresAt)
 	}
-	if err := orderExpired(); err != nil {
+	if err := fillExpired(); err != nil {
 		s.release(held)
 		refuse(err)
 		return
@@ -282,7 +309,7 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 		httpErr(w, 409, "%v", err)
 		return
 	}
-	if err := orderExpired(); err != nil {
+	if err := fillExpired(); err != nil {
 		s.release(held)
 		refuse(err)
 		return
@@ -294,6 +321,74 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 		httpErr(w, 409, "%v", err)
 		return
 	}
-	s.st.AppendLog("order-fill", map[string]any{"txid": txid, "maker": sender.AID, "asset": asset.ID, "atoms": sent, "order": spk})
+	s.st.AppendLog("order-fill", map[string]any{"txid": txid, "maker": sender.AID, "taker": taker.AID, "asset": asset.ID, "atoms": sent, "order": spk})
 	httpJSON(w, map[string]any{"txid": txid})
+}
+
+// resolveOrderFillTaker identifies the single taker enclave whose key must
+// sign expiry_sig for a gated order fill by inspecting the transaction's
+// restricted-asset outputs, using canonical enclave grouping (groupEnclaves).
+func (s *Server) resolveOrderFillTaker(tx *elements.Tx, asset *store.Asset, sender *store.User, orderSPK string) (*store.User, int, error) {
+	assetCommit := hex.EncodeToString(explicitAssetCommit(asset.ID))
+	var (
+		recipients    = map[string]*store.User{}
+		makerReceived bool
+		outOfEnclave  bool
+	)
+	s.st.View(func(st *store.State) {
+		groups := groupEnclaves(st)
+		spks := map[string]*store.User{}
+		for _, canon := range groups.accounts() {
+			u := st.Users[canon]
+			if u == nil {
+				continue
+			}
+			cp := *u
+			if tr, err := s.treeFor(&cp, asset); err == nil {
+				spks[hex.EncodeToString(tr.ScriptPubKey())] = &cp
+			}
+		}
+		senderCanon := groups.of(sender.AID)
+		for _, out := range tx.Out {
+			if hex.EncodeToString(out.Asset) != assetCommit {
+				continue
+			}
+			if len(out.ScriptPubKey) == 0 || (len(out.ScriptPubKey) == 1 && out.ScriptPubKey[0] == 0x6a) {
+				continue
+			}
+			spk := hex.EncodeToString(out.ScriptPubKey)
+			if spk == orderSPK {
+				continue
+			}
+			u, ok := spks[spk]
+			if !ok {
+				outOfEnclave = true
+				return
+			}
+			v, ok := elements.ExplicitValueAmount(out.Value)
+			if !ok || v == 0 {
+				continue
+			}
+			if u.AID == senderCanon {
+				makerReceived = true
+				continue
+			}
+			recipients[u.AID] = u
+		}
+	})
+	if outOfEnclave {
+		return nil, 403, refuse("restricted asset to an out-of-enclave destination")
+	}
+	switch len(recipients) {
+	case 0:
+		if makerReceived {
+			return sender, 0, nil
+		}
+		return nil, 400, fmt.Errorf("a gated order fill must deliver the restricted asset to an enclave")
+	case 1:
+		for _, u := range recipients {
+			return u, 0, nil
+		}
+	}
+	return nil, 400, fmt.Errorf("a gated order fill must deliver to a single recipient enclave")
 }

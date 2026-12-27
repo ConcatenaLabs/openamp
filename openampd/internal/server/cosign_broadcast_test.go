@@ -1055,7 +1055,7 @@ func TestCosignBroadcast_UnansweredPreservesHTLCAndDeadlinesRechecked(t *testing
 		cur := now
 		f.s.clock = func() time.Time { return cur }
 		maker, _ := regUserWithKey(t, f.st)
-		buyer, _ := regUserWithKey(t, f.st)
+		buyer, buyerKey := regUserWithKey(t, f.st)
 
 		fillScript := []byte{0x51}
 		expiry := uint32(now.Add(2 * time.Hour).Unix())
@@ -1092,9 +1092,12 @@ func TestCosignBroadcast_UnansweredPreservesHTLCAndDeadlinesRechecked(t *testing
 				cur = time.Unix(int64(expiry), 0)
 			},
 		}
+		takerExp := time.Unix(int64(expiry), 0).Add(10 * time.Minute).Unix()
+		takerSig := signFillExpiry(t, buyerKey, fillTx, takerExp)
 		code, body := callCosignWith(t, f.s, map[string]any{
 			"tx": hex.EncodeToString(fillTx.Serialize()), "asset": f.asset.ID, "sender_aid": maker.AID,
 			"order_inputs": []map[string]any{{"input": 0}}, "broadcast": true,
+			"expires_at": takerExp, "expiry_sig": takerSig,
 		})
 		if code != 403 || !strings.Contains(body, "expired") {
 			t.Fatalf("order fill crossing expiry before broadcast: got %d %s, want 403 expired", code, body)
@@ -1253,7 +1256,7 @@ func TestCosign_HardeningInvariants(t *testing.T) {
 		now := time.Unix(1_800_000_000, 0)
 		f.s.clock = func() time.Time { return now }
 		maker, _ := regUserWithKey(t, f.st)
-		buyer, _ := regUserWithKey(t, f.st)
+		buyer, buyerKey := regUserWithKey(t, f.st)
 
 		fillScript := []byte{0x51}
 		expiry := uint32(now.Add(2 * time.Hour).Unix())
@@ -1288,9 +1291,11 @@ func TestCosign_HardeningInvariants(t *testing.T) {
 		badAssetTx.In = []*elements.TxIn{{Prevout: elements.OutPoint{Hash: internalHash(wrongAssetPrev.TxID()), N: 0}, Sequence: 0xffffffff}}
 		badAssetTx.Out = []*elements.TxOut{enclaveOut(t, f.s, buyer, f.asset, 100)}
 		badAssetTx.NormalizeWitness()
+		takerExp := now.Add(10 * time.Minute).Unix()
 		code, body := callCosignWith(t, f.s, map[string]any{
 			"tx": hex.EncodeToString(badAssetTx.Serialize()), "asset": f.asset.ID, "sender_aid": maker.AID,
 			"order_inputs": []map[string]any{{"input": 0}}, "broadcast": true,
+			"expires_at": takerExp, "expiry_sig": signFillExpiry(t, buyerKey, badAssetTx, takerExp),
 		})
 		if code != 403 || !strings.Contains(body, "does not carry this asset") {
 			t.Fatalf("gated fill wrong asset: got %d %s, want 403", code, body)
@@ -1303,6 +1308,7 @@ func TestCosign_HardeningInvariants(t *testing.T) {
 		code, body = callCosignWith(t, f.s, map[string]any{
 			"tx": hex.EncodeToString(unbalTx.Serialize()), "asset": f.asset.ID, "sender_aid": maker.AID,
 			"order_inputs": []map[string]any{{"input": 0}}, "broadcast": true,
+			"expires_at": takerExp, "expiry_sig": signFillExpiry(t, buyerKey, unbalTx, takerExp),
 		})
 		if code != 403 || !strings.Contains(body, "do not match output atoms") {
 			t.Fatalf("gated fill unbalanced: got %d %s, want 403", code, body)
