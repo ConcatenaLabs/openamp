@@ -1397,8 +1397,9 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 		// Broadcast asks this server to complete and broadcast the transaction
 		// itself, so its signature never exists apart from a broadcast. The
 		// caller supplies the sender's signature on each claimed input
-		// (UserSigs) and the sender's signed expiry, which this server enforces:
-		// a trade the sender signed cannot be used after the time it chose.
+		// (UserSigs) and the sender's (or, for gated order fills, the taker's)
+		// signed expiry, which this server enforces: a signed trade cannot be
+		// broadcast after the time the signing party chose.
 		Broadcast bool              `json:"broadcast,omitempty"`
 		UserSigs  map[string]string `json:"user_sigs,omitempty"`
 		ExpiresAt int64             `json:"expires_at,omitempty"`
@@ -1571,7 +1572,7 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 		return
 	}
 	if len(req.OrderInputs) > 0 {
-		s.handleOrderFill(w, tx, spent, asset, sender, req.OrderInputs, dry, req.Broadcast)
+		s.handleOrderFill(w, tx, spent, asset, sender, req.OrderInputs, dry, req.Broadcast, req.ExpiresAt, req.ExpirySig)
 		return
 	}
 	assetCommit := hex.EncodeToString(explicitAssetCommit(asset.ID))

@@ -230,13 +230,14 @@ claw  : <K_issuer> OP_CHECKSIGVERIFY <K_policy> OP_CHECKSIG
 
 The output is admitted only when it is the script those terms build and the expiry is a time between 1 hour and 30 days ahead. The order then counts as the maker's coin in every balance, holder count and rule, and the placement is logged (`order-place`).
 
-**Filling.** A taker builds the fill with its own inputs signed and asks this server to co-sign and broadcast it in one step, so its signature never outlives its decision:
+**Filling.** A taker builds the fill with its own inputs signed, signs a broadcast deadline over `ExpiryDigest(txid, expires_at)` (`tagged_hash("openamp-dvp-v1", txid || expires_at_be64)`) with its enclave key, and asks this server to co-sign and broadcast it in one step, so neither the policy signature nor the taker's signed fill outlives its deadline:
 
 ```json
-{"tx": "...", "asset": "<id>", "sender_aid": "<maker>", "order_inputs": [{"input": 1}], "broadcast": true}
+{"tx": "...", "asset": "<id>", "sender_aid": "<maker>", "order_inputs": [{"input": 1}], "broadcast": true,
+ "expires_at": 1794400300, "expiry_sig": "<taker Schnorr sig hex>"}
 ```
 
-A fill spends exactly one order and no other coin of the asset. It is refused without `"broadcast": true` (400), at or after the expiry (403 `expired`), and by any rule (403, for example a buyer the asset does not admit). The answer is `{"txid"}`; the fill is recorded against the maker's velocity and logged (`order-fill`). `POST /v1/check` with the same body judges a fill without signing it.
+A fill spends exactly one order and no other coin of the asset, delivering to a single recipient enclave (or back to the maker's enclave on a self-fill). It is refused without `"broadcast": true` (400), without a valid taker `expires_at` / `expiry_sig` (400), at or after the order's or taker's expiry (403 `expired`), and by any rule (403, for example a buyer the asset does not admit). The answer is `{"txid"}`; the fill is recorded against the maker's velocity and logged (`order-fill`). `POST /v1/check` with the same body judges a fill without signing it.
 
 `e2e/gated_order.py` runs it against a node: a fill co-signed and broadcast, a fill without the policy signature and a reused one refused in blocks, the refund refused for every other destination, amount and index, and the collision matrix (the refund against a swap HTLC's refund in both orders, and against the maker's own resting SeqDEX bid in both positions), each refused in a block.
 

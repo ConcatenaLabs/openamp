@@ -35,6 +35,7 @@ own enclave. Then:
   7. the remainder of 400 goes home to the seller's enclave, keyless, mined.
 """
 import os
+import struct
 import sys
 import tempfile
 
@@ -179,17 +180,53 @@ class GatedOrderE2E(base.SwapHTLCE2E):
             tx = sized(tx_from_hex(self.w.signrawtransactionwithwallet(sized(tx).serialize().hex())["hex"]))
             return tx, ([fc[1], coin[1]] if at == 1 else [coin[1], fc[1]])
 
-        def ask(tx, idx=1, broadcast=True, expect=None):
+        def expiry_sig(key, tx, expires_at):
+            tx.rehash()
+            t = sha256(b"openamp-dvp-v1")
+            msg = bytes.fromhex(tx.hash) + struct.pack(">Q", expires_at)
+            return sign_schnorr(key, sha256(t + t + msg)).hex()
+
+        def ask(tx, idx=1, broadcast=True, expect=None, taker_key=None, expires_at=None, include_expiry=True):
             body = {"tx": tx.serialize().hex(), "asset": asset, "sender_aid": aids["seller"], "order_inputs": [{"input": idx}]}
             if broadcast:
                 body["broadcast"] = True
+                if include_expiry:
+                    exp = (self.now + HOUR) if expires_at is None else expires_at
+                    k = keys["buyer"] if taker_key is None else taker_key
+                    body["expires_at"] = exp
+                    body["expiry_sig"] = expiry_sig(k, tx, exp)
             return self.api("POST", "/v1/cosign", body, expect=expect)
 
         tx, _ = fill_tx(enclave["buyer"], 100)
+        # Dry-run (/v1/check) remains signature-free.
+        st, body = self.api("POST", "/v1/check", {
+            "tx": tx.serialize().hex(), "asset": asset, "sender_aid": aids["seller"], "order_inputs": [{"input": 1}],
+        }, expect=None)
+        assert st == 200 and body.get("atoms") == 100, body
         st, body = ask(tx, broadcast=False)
         assert st == 400 and "broadcast" in body["error"], body
+        st, body = ask(tx, include_expiry=False)
+        assert st == 400 and "expiry_sig" in body["error"], body
+        st, body = ask(tx, taker_key=keys["seller"])
+        assert st == 400 and "taker" in body["error"], body
+        # Tampered expires_at (body deadline differs from signed deadline) -> 400.
+        st, body = self.api("POST", "/v1/cosign", {
+            "tx": tx.serialize().hex(), "asset": asset, "sender_aid": aids["seller"],
+            "order_inputs": [{"input": 1}], "broadcast": True,
+            "expires_at": self.now + HOUR + 1, "expiry_sig": expiry_sig(keys["buyer"], tx, self.now + HOUR),
+        }, expect=None)
+        assert st == 400 and "taker" in body["error"], body
+        st, body = ask(tx, expires_at=self.now - 10)
+        assert st == 403 and "expired" in body["error"], body
+        # Multi-recipient fill (buyer + other) -> 400 single-recipient refusal.
+        multi = CTransaction()
+        multi.nVersion = 2
+        multi.vin = list(tx.vin)
+        multi.vout = [self.asset_out(enclave["buyer"], 50), self.asset_out(enclave["other"], 50)] + list(tx.vout[1:])
+        st, body = ask(sized(multi))
+        assert st == 400 and "single recipient" in body["error"], body
         tx2, _ = fill_tx(enclave["other"], 100)
-        st, body = ask(tx2)
+        st, body = ask(tx2, taker_key=keys["other"])
         assert st == 403 and "category" in body["error"], body
         self.rec("server_refusals", {"without_broadcast": "400", "to_an_account_without_the_category": body})
         # A fill that also spends the seller's HTLC is refused before any signature.
