@@ -687,14 +687,18 @@ func (s *Server) releaseWithPlacements(h *hold, prevHTLCs map[string]*store.HTLC
 			if prev == nil {
 				delete(st.HTLCs, spk)
 			} else {
-				st.HTLCs[spk] = prev
+				restored := *prev
+				restored.EmptyAt = 0
+				st.HTLCs[spk] = &restored
 			}
 		}
 		for spk, prev := range prevOrders {
 			if prev == nil {
 				delete(st.GatedOrders, spk)
 			} else {
-				st.GatedOrders[spk] = prev
+				restored := *prev
+				restored.EmptyAt = 0
+				st.GatedOrders[spk] = &restored
 			}
 		}
 		return nil
