@@ -136,6 +136,12 @@ type Server struct {
 	// fee-picker failures sweep once, not once each.
 	consolidateMu sync.Mutex
 
+	// placementScanMu guards placementScannedAt and placementRetryAfter, which
+	// throttle UTXO-set re-scans of expired HTLC/gated-order scripts.
+	placementScanMu     sync.Mutex
+	placementScannedAt  map[string]int64
+	placementRetryAfter time.Time
+
 	genesis [32]byte // internal order
 
 	// tool runs token-covenants; nil when supply caps are not configured.

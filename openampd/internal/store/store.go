@@ -287,15 +287,17 @@ func (r *TransferRecord) Outflow() uint64 {
 // for anyone to send it home to the seller's enclave after TSeq. Everything
 // its script commits to is here, so the server rebuilds it to recognise it.
 type HTLC struct {
-	SPK       string `json:"spk"`
-	Asset     string `json:"asset"`
-	SellerAID string `json:"seller_aid"`
-	BuyerAID  string `json:"buyer_aid"`
-	Hash      string `json:"hash"`
-	TSeq      uint32 `json:"t_seq"`
-	Value     uint64 `json:"value"`
-	LockTxid  string `json:"lock_txid"`
-	Vout      uint32 `json:"vout"`
+	SPK            string   `json:"spk"`
+	Asset          string   `json:"asset"`
+	SellerAID      string   `json:"seller_aid"`
+	BuyerAID       string   `json:"buyer_aid"`
+	Hash           string   `json:"hash"`
+	TSeq           uint32   `json:"t_seq"`
+	Value          uint64   `json:"value"`
+	LockTxid       string   `json:"lock_txid"`
+	Vout           uint32   `json:"vout"`
+	ExtraLockTxids []string `json:"extra_lock_txids,omitempty"`
+	EmptyAt        int64    `json:"empty_at,omitempty"`
 }
 
 // GatedOrder is a holder's resting offer to sell a restricted asset on the
@@ -303,13 +305,15 @@ type HTLC struct {
 // goes home to the maker after Expiry. A partial fill keeps the remainder at
 // the same script, so the record, keyed by script, covers every coin of it.
 type GatedOrder struct {
-	SPK      string `json:"spk"`
-	Asset    string `json:"asset"`
-	MakerAID string `json:"maker_aid"`
-	Fill     string `json:"fill"` // the SeqDEX fill covenant it wraps (hex)
-	Expiry   uint32 `json:"expiry"`
-	LockTxid string `json:"lock_txid"`
-	Vout     uint32 `json:"vout"`
+	SPK            string   `json:"spk"`
+	Asset          string   `json:"asset"`
+	MakerAID       string   `json:"maker_aid"`
+	Fill           string   `json:"fill"` // the SeqDEX fill covenant it wraps (hex)
+	Expiry         uint32   `json:"expiry"`
+	LockTxid       string   `json:"lock_txid"`
+	Vout           uint32   `json:"vout"`
+	ExtraLockTxids []string `json:"extra_lock_txids,omitempty"`
+	EmptyAt        int64    `json:"empty_at,omitempty"`
 }
 
 type LogEntry struct {

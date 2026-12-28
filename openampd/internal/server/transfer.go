@@ -1760,21 +1760,37 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 			if len(htlcs) > 0 {
 				prevHTLCs = make(map[string]*store.HTLC, len(htlcs))
 				for _, e := range htlcs {
+					prev := st.HTLCs[e.SPK]
 					if _, recorded := prevHTLCs[e.SPK]; !recorded {
-						prevHTLCs[e.SPK] = st.HTLCs[e.SPK]
+						prevHTLCs[e.SPK] = prev
 					}
-					e.LockTxid = txid
-					st.HTLCs[e.SPK] = e
+					rec := *e
+					rec.LockTxid = txid
+					rec.EmptyAt = 0
+					if prev != nil {
+						rec.ExtraLockTxids = mergeLockTxids(txid, prev.LockTxid, prev.ExtraLockTxids)
+					} else {
+						rec.ExtraLockTxids = nil
+					}
+					st.HTLCs[e.SPK] = &rec
 				}
 			}
 			if len(orders) > 0 {
 				prevOrders = make(map[string]*store.GatedOrder, len(orders))
 				for _, o := range orders {
+					prev := st.GatedOrders[o.SPK]
 					if _, recorded := prevOrders[o.SPK]; !recorded {
-						prevOrders[o.SPK] = st.GatedOrders[o.SPK]
+						prevOrders[o.SPK] = prev
 					}
-					o.LockTxid = txid
-					st.GatedOrders[o.SPK] = o
+					rec := *o
+					rec.LockTxid = txid
+					rec.EmptyAt = 0
+					if prev != nil {
+						rec.ExtraLockTxids = mergeLockTxids(txid, prev.LockTxid, prev.ExtraLockTxids)
+					} else {
+						rec.ExtraLockTxids = nil
+					}
+					st.GatedOrders[o.SPK] = &rec
 				}
 			}
 			return nil

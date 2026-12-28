@@ -269,13 +269,22 @@ type ScanUnspent struct {
 // restricted asset at once), and a scan started by another client of the same
 // node is waited out for up to scanBusyWait.
 func (c *Client) ScanTxOutSet(spks []string) ([]ScanUnspent, error) {
+	unspents, _, _, err := c.ScanTxOutSetAt(spks)
+	return unspents, err
+}
+
+// ScanTxOutSetAt is ScanTxOutSet, also returning the chain tip hash and height
+// at which the node performed the UTXO-set scan.
+func (c *Client) ScanTxOutSetAt(spks []string) ([]ScanUnspent, string, int64, error) {
 	descs := make([]string, len(spks))
 	for i, s := range spks {
 		descs[i] = "raw(" + s + ")"
 	}
 	var res struct {
-		Success  bool          `json:"success"`
-		Unspents []ScanUnspent `json:"unspents"`
+		Success   bool          `json:"success"`
+		BestBlock string        `json:"bestblock"`
+		Height    int64         `json:"height"`
+		Unspents  []ScanUnspent `json:"unspents"`
 	}
 	mu := scanLock(c.nodeURL())
 	mu.Lock()
@@ -288,15 +297,15 @@ func (c *Client) ScanTxOutSet(spks []string) ([]ScanUnspent, error) {
 			break
 		}
 		if !IsRPCError(err, "Scan already in progress") || time.Now().Add(pause).After(deadline) {
-			return nil, err
+			return nil, "", 0, err
 		}
 		time.Sleep(pause)
 		pause = min(2*pause, time.Second)
 	}
 	if !res.Success {
-		return nil, fmt.Errorf("scantxoutset failed")
+		return nil, "", 0, fmt.Errorf("scantxoutset failed")
 	}
-	return res.Unspents, nil
+	return res.Unspents, res.BestBlock, res.Height, nil
 }
 
 // scanBusyWait bounds how long ScanTxOutSet waits for a scan that another
