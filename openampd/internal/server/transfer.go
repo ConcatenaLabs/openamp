@@ -1631,7 +1631,7 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	var htlcs []*store.HTLC
 	if len(req.HTLCOutputs) > 0 {
 		var escAdmitted map[string]*store.User
-		escAdmitted, htlcs, err = s.admitHTLCOutputs(tx, asset, sender, req.HTLCOutputs)
+		escAdmitted, htlcs, err = s.admitHTLCOutputs(tx, asset, sender, req.HTLCOutputs, dry)
 		if err != nil {
 			if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 				logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
@@ -1769,6 +1769,9 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 					rec.EmptyAt = 0
 					if prev != nil {
 						rec.ExtraLockTxids = mergeLockTxids(txid, prev.LockTxid, prev.ExtraLockTxids)
+						if prev.LockTxid == txid && prev.Vout != e.Vout && !slices.Contains(rec.ExtraLockTxids, txid) {
+							rec.ExtraLockTxids = append([]string{txid}, rec.ExtraLockTxids...)
+						}
 					} else {
 						rec.ExtraLockTxids = nil
 					}

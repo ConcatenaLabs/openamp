@@ -12,7 +12,7 @@ generateblock, not only refused by the mempool. Time is driven with the node's
 mock time, and openampd reads it as the chain's median time past.
 
 The seller locks three HTLCs of one restricted asset (E1, E2, E3, each for
-the same buyer behind its own secret) and two fee pots, in one transaction
+the same buyer behind its own secret) and three fee pots, in one transaction
 openampd co-signs as the seller's own move. Then:
 
   1. the scripts the server derived equal the scripts built here from the
@@ -447,28 +447,32 @@ class SwapHTLCE2E(BitcoinTestFramework):
         t_seq = self.now + 3 * HOUR
         cutoff = t_seq - HOUR
         taps = {e: htlc_tap(H[e], x["buyer"], policy_x, issuer_x, t_seq, seller_prog, self.A, HTLC_ATOMS) for e in H}
-        pots = {e: pot_tap(H[e], x["buyer"], t_seq, 1, payout[2:], self.BTC, POT) for e in ("E1", "E3")}
+        pots = {e: pot_tap(H[e], x["buyer"], t_seq, 1, payout[2:], self.BTC, POT) for e in ("E1", "E2", "E3")}
 
         # -- the lock -----------------------------------------------------------
-        self.log.info("lock: three HTLCs and two pots, co-signed as the seller's own move")
+        self.log.info("lock: three HTLCs and three pots, co-signed as the seller's own move")
         outs = [self.asset_out(taps[e].scriptPubKey, HTLC_ATOMS) for e in ("E1", "E2", "E3")]
         outs.append(self.asset_out(enclave["seller"], 1000 - 3 * HTLC_ATOMS))
-        outs += [self.btc_out(pots[e].scriptPubKey, POT) for e in ("E1", "E3")]
+        outs += [self.btc_out(pots[e].scriptPubKey, POT) for e in ("E1", "E2", "E3")]
         lock, spent = self.with_fee([seller_coin], outs)
         # Without the seller's own request, no HTLC is admitted or recorded.
         lock_req = {"tx": lock.serialize().hex(), "asset": asset, "sender_aid": aids["seller"], "inputs": [0],
-                    "htlc_outputs": [{"output": 0, "buyer_aid": aids["buyer"], "hash": H["E1"].hex(), "t_seq": t_seq}]}
+                    "htlc_outputs": [{"output": i, "buyer_aid": aids["buyer"], "hash": H[e].hex(), "t_seq": t_seq,
+                                      "fee_pot": {"output": 4 + i, "seller_program": payout[2:].hex()}}
+                                     for i, e in enumerate(("E1", "E2", "E3"))]}
         st, body = self.api("POST", "/v1/cosign", lock_req, expect=None)
         assert st == 403 and "sender_sig" in body["error"], body
         st, body = self.api("POST", "/v1/cosign", dict(lock_req, sender_sig=sender_sig(keys["buyer"], lock)), expect=None)
         assert st == 403 and "sender_sig" in body["error"], body
         self.rec("lock_without_the_sellers_request", body)
-        _, cs = self.api("POST", "/v1/cosign", {
-            "tx": lock.serialize().hex(), "asset": asset, "sender_aid": aids["seller"], "inputs": [0],
-            "sender_sig": sender_sig(keys["seller"], lock),
-            "htlc_outputs": [{"output": i, "buyer_aid": aids["buyer"], "hash": H[e].hex(), "t_seq": t_seq}
-                               for i, e in enumerate(("E1", "E2", "E3"))],
-        })
+        # Every HTLC requires its own valid fee pot.
+        no_pot_req = {"tx": lock.serialize().hex(), "asset": asset, "sender_aid": aids["seller"], "inputs": [0],
+                      "sender_sig": sender_sig(keys["seller"], lock),
+                      "htlc_outputs": [{"output": i, "buyer_aid": aids["buyer"], "hash": H[e].hex(), "t_seq": t_seq}
+                                       for i, e in enumerate(("E1", "E2", "E3"))]}
+        st, body = self.api("POST", "/v1/cosign", no_pot_req, expect=None)
+        assert st == 403 and "fee_pot" in body["error"], body
+        _, cs = self.api("POST", "/v1/cosign", dict(lock_req, sender_sig=sender_sig(keys["seller"], lock)))
         entry = cs["sigs"][0]
         assert entry["sighash"] == self.sighash(lock, spent, 0, bytes.fromhex(entry["leaf"])).hex()
         lock.wit.vtxinwit[0].scriptWitness.stack = [bytes.fromhex(entry["policy_sig"]),
@@ -478,7 +482,7 @@ class SwapHTLCE2E(BitcoinTestFramework):
         self.mine()
         lockt = tx_from_hex(node.getrawtransaction(lock_txid))
         E = {e: self.coin_at(lock_txid, i) for i, e in enumerate(("E1", "E2", "E3"))}
-        P = {"E1": self.coin_at(lock_txid, 4), "E3": self.coin_at(lock_txid, 5)}
+        P = {e: self.coin_at(lock_txid, 4 + i) for i, e in enumerate(("E1", "E2", "E3"))}
         # 1. the server's HTLC is the one built here from the terms alone.
         for i, e in enumerate(("E1", "E2", "E3")):
             assert bytes(lockt.vout[i].scriptPubKey) == bytes(taps[e].scriptPubKey), e

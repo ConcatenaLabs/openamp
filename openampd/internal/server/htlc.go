@@ -3,6 +3,9 @@ package server
 import (
 	"encoding/hex"
 	"fmt"
+	"log"
+	"maps"
+	"math"
 	"net/http"
 	"time"
 
@@ -35,11 +38,17 @@ const (
 	maxHTLCWindow = 7 * 24 * time.Hour
 )
 
+type feePotOutput struct {
+	Output        *int   `json:"output"`
+	SellerProgram string `json:"seller_program"`
+}
+
 type htlcOutput struct {
-	Output   int    `json:"output"`
-	BuyerAID string `json:"buyer_aid"`
-	Hash     string `json:"hash"`
-	TSeq     uint32 `json:"t_seq"`
+	Output   int           `json:"output"`
+	BuyerAID string        `json:"buyer_aid"`
+	Hash     string        `json:"hash"`
+	TSeq     uint32        `json:"t_seq"`
+	FeePot   *feePotOutput `json:"fee_pot"`
 }
 
 type htlcInput struct {
@@ -134,21 +143,94 @@ func parseHash(h string) ([32]byte, error) {
 	return out, nil
 }
 
+func isSellerRuleRefusal(code string) bool {
+	switch code {
+	case "sender_frozen", "pledged", "lockin", "velocity", "vesting":
+		return true
+	default:
+		return false
+	}
+}
+
 // admitHTLCOutputs checks each named output is the HTLC its terms describe,
-// for a registered buyer who could receive it now, and admits it as the
-// sender's own coin. It returns the admitted scripts and the records to store
-// once the lock is co-signed.
-func (s *Server) admitHTLCOutputs(tx *elements.Tx, asset *store.Asset, sender *store.User, outs []htlcOutput) (map[string]*store.User, []*store.HTLC, error) {
-	admitted := map[string]*store.User{}
-	var recs []*store.HTLC
+// paired with its own valid fee pot, for a registered buyer who could receive
+// it now, and admits it as the sender's own coin. On this HTLC lock path,
+// buyer-side eligibility and freeze refusals answer coarsely (without leaking
+// buyer status in HTTP responses or /v1/log, keeping detailed reasons in
+// server-side logs on live requests), while seller-side rule refusals keep
+// their specific codes.
+func (s *Server) admitHTLCOutputs(tx *elements.Tx, asset *store.Asset, sender *store.User, outs []htlcOutput, dry bool) (map[string]*store.User, []*store.HTLC, error) {
+	if len(outs) == 0 {
+		return nil, nil, nil
+	}
 	now := s.now()
 	assetCommit := hex.EncodeToString(explicitAssetCommit(asset.ID))
 	var height int64
-	s.st.View(func(st *store.State) { height = st.Height })
+	var senderPeers, issuerPeers map[string]bool
+	s.st.View(func(st *store.State) {
+		height = st.Height
+		senderPeers = enclavePeers(st, sender)
+		if asset.IssuerAID != "" {
+			if iu := st.Users[asset.IssuerAID]; iu != nil {
+				issuerPeers = enclavePeers(st, iu)
+			} else {
+				issuerPeers = map[string]bool{asset.IssuerAID: true}
+			}
+		}
+	})
+	if sender != nil && sender.AID != "" {
+		if senderPeers == nil {
+			senderPeers = map[string]bool{}
+		}
+		senderPeers[sender.AID] = true
+	}
+
+	usedOutputs := make(map[int]bool, 2*len(outs))
+	namedHTLCOutputs := make(map[int]bool, len(outs))
+	var restricted map[string]bool
+	var rates map[string]uint64
+
+	isPlainOut := func(idx int, out *elements.TxOut) bool {
+		if !isNullNonce(out.Nonce) {
+			return false
+		}
+		return idx >= len(tx.OutWit) || tx.OutWit[idx].IsNull()
+	}
+	refuseBuyer := func(output int, buyerAID, detail string) error {
+		if !dry {
+			log.Printf("htlc-lock refused: seller=%q buyer=%q asset=%q output=%d: %q", sender.AID, buyerAID, asset.ID, output, detail)
+		}
+		return refuseCode("htlc", "HTLC output %d: the buyer cannot receive this asset", output)
+	}
+
+	type parsedHTLC struct {
+		output           int
+		buyerAID         string
+		hash             [32]byte
+		tSeq             uint32
+		value            uint64
+		potIdx           int
+		sellerProg       []byte
+		potAssetInternal [32]byte
+		potValue         uint64
+		buyer            *store.User
+	}
+	parsed := make([]parsedHTLC, 0, len(outs))
+	var totalLocked uint64
+	onlyIssuer := true
+
+	// Pass 1: validate structure, fee-pot assets/amounts, self-lock, and cumulative
+	// seller-side rules across all outputs before inspecting any buyer's status.
 	for _, o := range outs {
 		if o.Output < 0 || o.Output >= len(tx.Out) {
 			return nil, nil, refuseCode("htlc", "HTLC output %d out of range", o.Output)
 		}
+		if usedOutputs[o.Output] {
+			return nil, nil, refuseCode("htlc", "HTLC output %d is already used", o.Output)
+		}
+		usedOutputs[o.Output] = true
+		namedHTLCOutputs[o.Output] = true
+
 		out := tx.Out[o.Output]
 		if hex.EncodeToString(out.Asset) != assetCommit {
 			return nil, nil, refuseCode("htlc", "HTLC output %d does not carry this asset", o.Output)
@@ -156,6 +238,9 @@ func (s *Server) admitHTLCOutputs(tx *elements.Tx, asset *store.Asset, sender *s
 		value, ok := elements.ExplicitValueAmount(out.Value)
 		if !ok || value == 0 {
 			return nil, nil, refuseCode("htlc", "HTLC output %d must carry an explicit, nonzero amount", o.Output)
+		}
+		if !isPlainOut(o.Output, out) {
+			return nil, nil, refuseCode("htlc", "HTLC output %d carries a proof or a nonce: every lock output is plain", o.Output)
 		}
 		hash, err := parseHash(o.Hash)
 		if err != nil {
@@ -168,41 +253,156 @@ func (s *Server) admitHTLCOutputs(tx *elements.Tx, asset *store.Asset, sender *s
 		if tSeq.Before(now.Add(minHTLCWindow)) || tSeq.After(now.Add(maxHTLCWindow)) {
 			return nil, nil, refuseCode("htlc", "HTLC output %d: t_seq must be between %s and %s from now", o.Output, minHTLCWindow, maxHTLCWindow)
 		}
-		var buyer *store.User
-		s.st.View(func(st *store.State) {
-			if u, ok := st.Users[o.BuyerAID]; ok {
-				cp := *u
-				buyer = &cp
-			}
-		})
-		if buyer == nil {
-			return nil, nil, refuseCode("unregistered", "HTLC output %d: the buyer is not registered", o.Output)
+
+		if o.FeePot == nil || o.FeePot.Output == nil {
+			return nil, nil, refuseCode("htlc", "HTLC output %d requires a fee_pot", o.Output)
 		}
-		if s.peersOf(sender)[buyer.AID] {
+		potIdx := *o.FeePot.Output
+		if potIdx < 0 || potIdx >= len(tx.Out) {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: fee pot output %d out of range", o.Output, potIdx)
+		}
+		if usedOutputs[potIdx] {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: fee pot output %d is already used", o.Output, potIdx)
+		}
+		usedOutputs[potIdx] = true
+
+		sellerProg, err := hex.DecodeString(o.FeePot.SellerProgram)
+		if err != nil || len(sellerProg) != 32 {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: fee_pot.seller_program must be 64 hex characters", o.Output)
+		}
+		potOut := tx.Out[potIdx]
+		if len(potOut.Asset) != 33 || potOut.Asset[0] != 1 {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: fee pot output %d must carry an explicit fee asset", o.Output, potIdx)
+		}
+		potValue, ok := elements.ExplicitValueAmount(potOut.Value)
+		if !ok || potValue == 0 {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: fee pot output %d must carry an explicit, nonzero amount", o.Output, potIdx)
+		}
+		if !isPlainOut(potIdx, potOut) {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: fee pot output %d carries a proof or a nonce: every lock output is plain", o.Output, potIdx)
+		}
+		var potAssetInternal [32]byte
+		copy(potAssetInternal[:], potOut.Asset[1:])
+		potAssetDisplay := displayHash(potAssetInternal)
+		if restricted == nil {
+			restricted = s.restrictedIDs()
+		}
+		if restricted[potAssetDisplay] {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: fee pot output %d carries a restricted asset, which never pays a fee", o.Output, potIdx)
+		}
+		if rates == nil {
+			if s.node == nil {
+				return nil, nil, fmt.Errorf("node RPC client unavailable for fee rate check")
+			}
+			rates, err = FeeRates(s.node.Call)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		rate := rates[potAssetDisplay]
+		if rate == 0 {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: fee pot output %d does not carry an accepted fee asset", o.Output, potIdx)
+		}
+		if s.cfg.FeeSats > 0 {
+			minFee, ok := feeAtomsAt(s.cfg.FeeSats, rate)
+			if !ok || potValue < minFee {
+				return nil, nil, refuseCode("htlc", "HTLC output %d: fee pot output %d carries %d atoms, below the %d atoms needed for a claim fee", o.Output, potIdx, potValue, minFee)
+			}
+		}
+
+		if senderPeers[o.BuyerAID] {
 			return nil, nil, refuseCode("htlc", "HTLC output %d: the buyer is the seller", o.Output)
 		}
-		if s.recipientFrozen(buyer, asset) {
-			return nil, nil, refuseCode("frozen", "HTLC output %d: the buyer is frozen", o.Output)
+		if totalLocked > math.MaxUint64-value {
+			return nil, nil, refuseCode("htlc", "HTLC output %d amount overflows", o.Output)
 		}
-		tree, err := s.htlcTree(asset, sender, buyer, hash, o.TSeq, value)
+		totalLocked += value
+		if !issuerPeers[o.BuyerAID] {
+			onlyIssuer = false
+		}
+		parsed = append(parsed, parsedHTLC{
+			output:           o.Output,
+			buyerAID:         o.BuyerAID,
+			hash:             hash,
+			tSeq:             o.TSeq,
+			value:            value,
+			potIdx:           potIdx,
+			sellerProg:       sellerProg,
+			potAssetInternal: potAssetInternal,
+			potValue:         potValue,
+		})
+	}
+
+	if err := s.checkSellerRules(asset, sender, totalLocked, onlyIssuer, height); err != nil {
+		return nil, nil, err
+	}
+
+	// Pass 2: all seller-side rules passed; resolve buyers, verify both scripts,
+	// reject unnamed twin HTLC outputs, and evaluate buyer-side eligibility coarsely.
+	admitted := map[string]*store.User{}
+	recs := make([]*store.HTLC, 0, len(parsed))
+	for i := range parsed {
+		p := &parsed[i]
+		s.st.View(func(st *store.State) {
+			if u, ok := st.Users[p.buyerAID]; ok {
+				cp := *u
+				p.buyer = &cp
+			}
+		})
+		if p.buyer == nil || len(p.buyer.Pubkeys) == 0 || !validXOnly(p.buyer.Pubkeys[0]) {
+			return nil, nil, refuseBuyer(p.output, p.buyerAID, "buyer is not registered")
+		}
+		tree, err := s.htlcTree(asset, sender, p.buyer, p.hash, p.tSeq, p.value)
 		if err != nil {
 			return nil, nil, err
 		}
 		spk := hex.EncodeToString(tree.ScriptPubKey())
-		if spk != hex.EncodeToString(out.ScriptPubKey) {
-			return nil, nil, refuseCode("htlc", "output %d is not the HTLC its terms describe", o.Output)
+		if spk != hex.EncodeToString(tx.Out[p.output].ScriptPubKey) {
+			return nil, nil, refuseCode("htlc", "output %d is not the HTLC its terms describe", p.output)
 		}
-		// The buyer must be able to receive the coin now; otherwise the seller
-		// would lock a coin nobody can claim, and the buyer's bitcoin would wait
-		// for nothing. The claim is judged again, in full, when it comes.
-		if err := s.checkRules(asset, sender, map[string]uint64{buyer.AID: value}, 0, height); err != nil {
-			return nil, nil, err
+		potTree, err := elements.FeePotTree(elements.FeePotTerms{
+			Hash:          p.hash,
+			BuyerX:        elements.MustHex32(p.buyer.Pubkeys[0]),
+			TSeq:          p.tSeq,
+			SellerVersion: 1,
+			SellerProgram: p.sellerProg,
+			FeeAsset:      p.potAssetInternal,
+			Value:         p.potValue,
+		})
+		if err != nil {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: fee pot: %v", p.output, err)
+		}
+		if hex.EncodeToString(potTree.ScriptPubKey()) != hex.EncodeToString(tx.Out[p.potIdx].ScriptPubKey) {
+			return nil, nil, refuseCode("htlc", "HTLC output %d: output %d is not the fee pot its terms describe", p.output, p.potIdx)
 		}
 		admitted[spk] = sender
 		recs = append(recs, &store.HTLC{
-			SPK: spk, Asset: asset.ID, SellerAID: sender.AID, BuyerAID: buyer.AID,
-			Hash: hex.EncodeToString(hash[:]), TSeq: o.TSeq, Value: value, Vout: uint32(o.Output),
+			SPK: spk, Asset: asset.ID, SellerAID: sender.AID, BuyerAID: p.buyer.AID,
+			Hash: hex.EncodeToString(p.hash[:]), TSeq: p.tSeq, Value: p.value, Vout: uint32(p.output),
 		})
+	}
+	for i, out := range tx.Out {
+		if !namedHTLCOutputs[i] && admitted[hex.EncodeToString(out.ScriptPubKey)] != nil {
+			return nil, nil, refuseCode("htlc", "output %d carries an HTLC script without being listed in htlc_outputs", i)
+		}
+	}
+
+	buyerTotals := make(map[string]uint64, len(parsed))
+	for i := range parsed {
+		p := &parsed[i]
+		if s.recipientFrozen(p.buyer, asset) {
+			return nil, nil, refuseBuyer(p.output, p.buyer.AID, "buyer is frozen")
+		}
+		buyerTotals[p.buyer.AID] += p.value
+		if err := s.checkRules(asset, sender, maps.Clone(buyerTotals), 0, height); err != nil {
+			if pr, ok := err.(*PolicyRefusal); ok {
+				if isSellerRuleRefusal(pr.Code) {
+					return nil, nil, pr
+				}
+				return nil, nil, refuseBuyer(p.output, p.buyer.AID, pr.Reason)
+			}
+			return nil, nil, err
+		}
 	}
 	return admitted, recs, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/ConcatenaLabs/openamp/openampd/internal/store"
@@ -22,8 +23,11 @@ const (
 )
 
 type placementPruneSnap struct {
-	lockTxid string
-	deadline int64
+	lockTxid     string
+	deadline     int64
+	rawEmptyAt   int64
+	spent        bool
+	alreadyEmpty bool
 }
 
 func mergeLockTxids(current string, prevMain string, prevExtra []string) []string {
@@ -46,35 +50,166 @@ func mergeLockTxids(current string, prevMain string, prevExtra []string) []strin
 type placementPending struct {
 	txids        map[string]bool
 	senderAssets map[string]bool
+	claimTxids   map[string]bool
+	orderSPKs    map[string]bool
 }
 
 func assetSenderKey(assetID, aid string) string {
 	return assetID + "\x00" + aid
 }
 
-func pendingPlacements(st *store.State) (placementPending, enclaveGroups) {
-	p := placementPending{
-		txids:        make(map[string]bool),
-		senderAssets: make(map[string]bool),
+type placementTransferState struct {
+	pending           placementPending
+	groups            enclaveGroups
+	claimOutpoints    map[string]int64
+	claimTxids        map[string]int64
+	orderFills        map[string]int64
+	confirmedTxids    map[string]bool
+	releasedTxHeights map[string]int64
+}
+
+func inspectPlacementTransfers(st *store.State, forkAt int64, confirmed map[string]int64, spends map[string]blockSpend, simulateFollow bool) placementTransferState {
+	pts := placementTransferState{
+		pending: placementPending{
+			txids:        make(map[string]bool),
+			senderAssets: make(map[string]bool),
+			claimTxids:   make(map[string]bool),
+			orderSPKs:    make(map[string]bool),
+		},
+		groups:            groupEnclaves(st),
+		claimOutpoints:    make(map[string]int64),
+		claimTxids:        make(map[string]int64),
+		orderFills:        make(map[string]int64),
+		confirmedTxids:    make(map[string]bool),
+		releasedTxHeights: make(map[string]int64),
 	}
-	groups := groupEnclaves(st)
 	for i := range st.Transfers {
-		t := &st.Transfers[i]
-		if t.Height >= 0 || t.Released != 0 {
+		rec := st.Transfers[i]
+		if simulateFollow {
+			followRecord(&rec, forkAt, confirmed, spends)
+		}
+		if rec.Height >= 0 && rec.Released == 0 {
+			if rec.Txid != "" {
+				pts.confirmedTxids[rec.Txid] = true
+			}
+			switch rec.Kind {
+			case "htlc-claim":
+				if rec.ID != "" {
+					if prev, ok := pts.claimOutpoints[rec.ID]; !ok || rec.Height > prev {
+						pts.claimOutpoints[rec.ID] = rec.Height
+					}
+					if txid, _, ok := strings.Cut(rec.ID, ":"); ok && txid != "" {
+						if prev, ok := pts.claimTxids[txid]; !ok || rec.Height > prev {
+							pts.claimTxids[txid] = rec.Height
+						}
+					}
+				}
+			case "order-fill":
+				if rec.ID != "" {
+					if prev, ok := pts.orderFills[rec.ID]; !ok || rec.Height > prev {
+						pts.orderFills[rec.ID] = rec.Height
+					}
+				}
+			}
 			continue
 		}
-		if t.Txid != "" {
-			p.txids[t.Txid] = true
+		if rec.Released > 0 {
+			if rec.Txid != "" && rec.Released > pts.releasedTxHeights[rec.Txid] {
+				pts.releasedTxHeights[rec.Txid] = rec.Released
+			}
+			continue
 		}
-		// Ordinary transfers/placements (Kind == "") can fund an HTLC or gated
-		// order belonging to the sender (or an enclave peer), including legacy
-		// twin locks whose LockTxid was overwritten before ExtraLockTxids
-		// existed.
-		if t.Kind == "" && t.Asset != "" && t.SenderAID != "" {
-			p.senderAssets[assetSenderKey(t.Asset, groups.of(t.SenderAID))] = true
+		if rec.Txid != "" {
+			pts.pending.txids[rec.Txid] = true
+		}
+		switch rec.Kind {
+		case "":
+			// Ordinary transfers/placements (Kind == "") can fund an HTLC or gated
+			// order belonging to the sender (or an enclave peer), including legacy
+			// twin locks whose LockTxid was overwritten before ExtraLockTxids
+			// existed.
+			if rec.Asset != "" && rec.SenderAID != "" {
+				pts.pending.senderAssets[assetSenderKey(rec.Asset, pts.groups.of(rec.SenderAID))] = true
+			}
+		case "htlc-claim":
+			if txid, _, ok := strings.Cut(rec.ID, ":"); ok && txid != "" {
+				pts.pending.claimTxids[txid] = true
+			}
+		case "order-fill":
+			if rec.ID != "" {
+				pts.pending.orderSPKs[rec.ID] = true
+			}
 		}
 	}
-	return p, groups
+	return pts
+}
+
+func (pts placementTransferState) allLocksReleasedHeight(lockTxid string, extra []string) int64 {
+	if lockTxid == "" || pts.confirmedTxids[lockTxid] || pts.pending.txids[lockTxid] {
+		return -1
+	}
+	maxRel := pts.releasedTxHeights[lockTxid]
+	if maxRel <= 0 {
+		return -1
+	}
+	for _, id := range extra {
+		if id == "" {
+			continue
+		}
+		if pts.confirmedTxids[id] || pts.pending.txids[id] {
+			return -1
+		}
+		rel := pts.releasedTxHeights[id]
+		if rel <= 0 {
+			return -1
+		}
+		if rel > maxRel {
+			maxRel = rel
+		}
+	}
+	return maxRel
+}
+
+func (pts placementTransferState) htlcSpendHeight(e *store.HTLC, spends map[string]blockSpend) int64 {
+	best := int64(-1)
+	if e.LockTxid != "" {
+		op := fmt.Sprintf("%s:%d", e.LockTxid, e.Vout)
+		if h, ok := pts.claimOutpoints[op]; ok && h > best {
+			best = h
+		}
+		if sp, ok := spends[op]; ok && sp.height > best {
+			best = sp.height
+		}
+	}
+	for _, id := range e.ExtraLockTxids {
+		if id == "" {
+			continue
+		}
+		if h, ok := pts.claimTxids[id]; ok && h > best {
+			best = h
+		}
+	}
+	if rel := pts.allLocksReleasedHeight(e.LockTxid, e.ExtraLockTxids); rel > best {
+		best = rel
+	}
+	return best
+}
+
+func (pts placementTransferState) orderSpendHeight(spk string, o *store.GatedOrder, spends map[string]blockSpend) int64 {
+	best := int64(-1)
+	if h, ok := pts.orderFills[spk]; ok && h > best {
+		best = h
+	}
+	if o.LockTxid != "" {
+		op := fmt.Sprintf("%s:%d", o.LockTxid, o.Vout)
+		if sp, ok := spends[op]; ok && sp.height > best {
+			best = sp.height
+		}
+	}
+	if rel := pts.allLocksReleasedHeight(o.LockTxid, o.ExtraLockTxids); rel > best {
+		best = rel
+	}
+	return best
 }
 
 func (p placementPending) ownLockPending(lockTxid string, extra []string) bool {
@@ -93,8 +228,28 @@ func (p placementPending) ownerPending(groups enclaveGroups, assetID, ownerAID s
 	return assetID != "" && ownerAID != "" && p.senderAssets[assetSenderKey(assetID, groups.of(ownerAID))]
 }
 
+func (p placementPending) claimPending(lockTxid string, extra []string) bool {
+	if lockTxid != "" && p.claimTxids[lockTxid] {
+		return true
+	}
+	for _, id := range extra {
+		if id != "" && p.claimTxids[id] {
+			return true
+		}
+	}
+	return false
+}
+
 func (p placementPending) blocks(groups enclaveGroups, assetID, ownerAID, lockTxid string, extra []string) bool {
 	return p.ownLockPending(lockTxid, extra) || p.ownerPending(groups, assetID, ownerAID)
+}
+
+func (p placementPending) blocksHTLC(groups enclaveGroups, e *store.HTLC) bool {
+	return p.blocks(groups, e.Asset, e.SellerAID, e.LockTxid, e.ExtraLockTxids) || p.claimPending(e.LockTxid, e.ExtraLockTxids)
+}
+
+func (p placementPending) blocksOrder(groups enclaveGroups, spk string, o *store.GatedOrder) bool {
+	return p.blocks(groups, o.Asset, o.MakerAID, o.LockTxid, o.ExtraLockTxids) || p.orderSPKs[spk]
 }
 
 func (s *Server) notePlacementScanBackoff(now time.Time) {
@@ -134,17 +289,25 @@ func (s *Server) recordPlacementScan(spks []string, dropped map[string]bool, tip
 	}
 }
 
-func (s *Server) needsPlacementScan(spk string, emptyAt, tip int64, forkAt int64, funded bool) bool {
+func effectiveEmptyHeight(emptyAt, tip, forkAt int64, funded bool) int64 {
+	if funded || (forkAt >= 0 && emptyAt >= forkAt) || (emptyAt > 0 && tip < emptyAt) {
+		return 0
+	}
+	return emptyAt
+}
+
+func (s *Server) needsPlacementScan(spk string, emptyAt, tip, forkAt int64, funded, wallExpired bool, spendHeight int64) bool {
 	if tip <= 0 {
 		return false
 	}
-	if funded || (forkAt >= 0 && emptyAt >= forkAt) || (emptyAt > 0 && tip < emptyAt) {
-		emptyAt = 0
-	}
+	emptyAt = effectiveEmptyHeight(emptyAt, tip, forkAt, funded)
 	if emptyAt > 0 {
 		// Already observed empty: only do the final verification scan once
 		// recentBlockWindow blocks have elapsed since emptyAt.
 		return emptyAt <= tip-recentBlockWindow
+	}
+	if !wallExpired && spendHeight < 0 {
+		return false
 	}
 	s.placementScanMu.Lock()
 	last, seen := s.placementScannedAt[spk]
@@ -152,15 +315,29 @@ func (s *Server) needsPlacementScan(spk string, emptyAt, tip int64, forkAt int64
 	if !seen || forkAt >= 0 || funded || tip < last {
 		return true
 	}
-	return tip-last >= placementRescanBlocks
+	if spendHeight > last {
+		return true
+	}
+	if wallExpired {
+		return tip-last >= placementRescanBlocks
+	}
+	return false
 }
 
-// preparePlacementPrune inspects expired HTLC and gated-order records outside
-// the store write lock and runs at most one batched ScanTxOutSet when any
-// candidate needs an initial or final emptiness check. Every chain observation
-// (getblockchaininfo, scantxoutset, and a post-scan tip check) must match
-// (tip, tipHash); any tip advance or reorg mid-scan discards the result.
-func (s *Server) preparePlacementPrune(tip int64, tipHash string, forkAt int64, fundedSPKs map[string]bool) (
+// preparePlacementPrune inspects spent, released, or expired HTLC and
+// gated-order records outside the store write lock and runs at most one
+// batched ScanTxOutSet when any candidate needs an initial or final emptiness
+// check. Every chain observation (getblockchaininfo when deadline expiry is
+// needed, scantxoutset, and a post-scan tip check) must match (tip, tipHash);
+// any tip advance or reorg mid-scan discards the result.
+func (s *Server) preparePlacementPrune(
+	tip int64,
+	tipHash string,
+	forkAt int64,
+	confirmed map[string]int64,
+	spends map[string]blockSpend,
+	fundedSPKs map[string]bool,
+) (
 	medianTime int64,
 	wallNow int64,
 	htlcSnaps map[string]placementPruneSnap,
@@ -179,58 +356,87 @@ func (s *Server) preparePlacementPrune(tip int64, tipHash string, forkAt int64, 
 	}
 	var maybeHTLCs map[string]placementPruneSnap
 	var maybeOrders map[string]placementPruneSnap
+	needMedianTime := false
 	s.st.View(func(st *store.State) {
 		if len(st.HTLCs) == 0 && len(st.GatedOrders) == 0 {
 			return
 		}
-		pending, groups := pendingPlacements(st)
+		pts := inspectPlacementTransfers(st, forkAt, confirmed, spends, true)
 		for spk, e := range st.HTLCs {
-			if int64(e.TSeq) >= wallNow || pending.blocks(groups, e.Asset, e.SellerAID, e.LockTxid, e.ExtraLockTxids) {
+			if pts.pending.blocksHTLC(pts.groups, e) {
 				continue
 			}
-			if !s.needsPlacementScan(spk, e.EmptyAt, tip, forkAt, fundedSPKs[spk]) {
+			wallExpired := int64(e.TSeq) < wallNow
+			spendH := pts.htlcSpendHeight(e, spends)
+			alreadyEmpty := effectiveEmptyHeight(e.EmptyAt, tip, forkAt, fundedSPKs[spk]) > 0
+			if !s.needsPlacementScan(spk, e.EmptyAt, tip, forkAt, fundedSPKs[spk], wallExpired, spendH) {
 				continue
 			}
 			if maybeHTLCs == nil {
 				maybeHTLCs = make(map[string]placementPruneSnap)
 			}
-			maybeHTLCs[spk] = placementPruneSnap{lockTxid: e.LockTxid, deadline: int64(e.TSeq)}
+			spent := spendH >= 0
+			if !spent && !alreadyEmpty {
+				needMedianTime = true
+			}
+			maybeHTLCs[spk] = placementPruneSnap{
+				lockTxid:     e.LockTxid,
+				deadline:     int64(e.TSeq),
+				rawEmptyAt:   e.EmptyAt,
+				spent:        spent,
+				alreadyEmpty: alreadyEmpty,
+			}
 		}
 		for spk, o := range st.GatedOrders {
-			if int64(o.Expiry) >= wallNow || pending.blocks(groups, o.Asset, o.MakerAID, o.LockTxid, o.ExtraLockTxids) {
+			if pts.pending.blocksOrder(pts.groups, spk, o) {
 				continue
 			}
-			if !s.needsPlacementScan(spk, o.EmptyAt, tip, forkAt, fundedSPKs[spk]) {
+			wallExpired := int64(o.Expiry) < wallNow
+			spendH := pts.orderSpendHeight(spk, o, spends)
+			alreadyEmpty := effectiveEmptyHeight(o.EmptyAt, tip, forkAt, fundedSPKs[spk]) > 0
+			if !s.needsPlacementScan(spk, o.EmptyAt, tip, forkAt, fundedSPKs[spk], wallExpired, spendH) {
 				continue
 			}
 			if maybeOrders == nil {
 				maybeOrders = make(map[string]placementPruneSnap)
 			}
-			maybeOrders[spk] = placementPruneSnap{lockTxid: o.LockTxid, deadline: int64(o.Expiry)}
+			spent := spendH >= 0
+			if !spent && !alreadyEmpty {
+				needMedianTime = true
+			}
+			maybeOrders[spk] = placementPruneSnap{
+				lockTxid:     o.LockTxid,
+				deadline:     int64(o.Expiry),
+				rawEmptyAt:   o.EmptyAt,
+				spent:        spent,
+				alreadyEmpty: alreadyEmpty,
+			}
 		}
 	})
 	if len(maybeHTLCs) == 0 && len(maybeOrders) == 0 {
 		return 0, wallNow, nil, nil, nil, nil, false
 	}
-	var info struct {
-		Blocks        int64  `json:"blocks"`
-		BestBlockHash string `json:"bestblockhash"`
-		MedianTime    int64  `json:"mediantime"`
+	if needMedianTime {
+		var info struct {
+			Blocks        int64  `json:"blocks"`
+			BestBlockHash string `json:"bestblockhash"`
+			MedianTime    int64  `json:"mediantime"`
+		}
+		if err := s.node.Call(&info, "getblockchaininfo"); err != nil {
+			log.Printf("follower: placement prune getblockchaininfo: %v", err)
+			s.notePlacementScanBackoff(s.wallClock())
+			return 0, wallNow, nil, nil, nil, nil, false
+		}
+		if info.MedianTime <= 0 || info.BestBlockHash != tipHash || info.Blocks != tip {
+			s.notePlacementScanBackoff(s.wallClock())
+			return 0, wallNow, nil, nil, nil, nil, false
+		}
+		medianTime = info.MedianTime
 	}
-	if err := s.node.Call(&info, "getblockchaininfo"); err != nil {
-		log.Printf("follower: placement prune getblockchaininfo: %v", err)
-		s.notePlacementScanBackoff(s.wallClock())
-		return 0, wallNow, nil, nil, nil, nil, false
-	}
-	if info.MedianTime <= 0 || info.BestBlockHash != tipHash || info.Blocks != tip {
-		s.notePlacementScanBackoff(s.wallClock())
-		return 0, wallNow, nil, nil, nil, nil, false
-	}
-	medianTime = info.MedianTime
 	seenSPK := make(map[string]bool, len(maybeHTLCs)+len(maybeOrders))
 	var scanSPKs []string
 	for spk, snap := range maybeHTLCs {
-		if snap.deadline >= medianTime {
+		if !snap.spent && !snap.alreadyEmpty && (medianTime <= 0 || snap.deadline >= medianTime) {
 			continue
 		}
 		if htlcSnaps == nil {
@@ -243,7 +449,7 @@ func (s *Server) preparePlacementPrune(tip int64, tipHash string, forkAt int64, 
 		}
 	}
 	for spk, snap := range maybeOrders {
-		if snap.deadline >= medianTime {
+		if !snap.spent && !snap.alreadyEmpty && (medianTime <= 0 || snap.deadline >= medianTime) {
 			continue
 		}
 		if orderSnaps == nil {
@@ -285,6 +491,7 @@ func (s *Server) applyPlacementPrune(
 	st *store.State,
 	tip int64,
 	forkAt int64,
+	spends map[string]blockSpend,
 	fundedSPKs map[string]bool,
 	medianTime int64,
 	wallNow int64,
@@ -292,26 +499,26 @@ func (s *Server) applyPlacementPrune(
 	orderSnaps map[string]placementPruneSnap,
 	liveSPKs map[string]bool,
 	scanned bool,
-) map[string]bool {
+) ([]string, map[string]bool) {
 	// Always clear EmptyAt (copy-on-write) for records invalidated by a fork,
 	// tip retreat, or any new output paying the script in a scanned block, even
 	// if no UTXO scan ran on this tick.
 	for spk, e := range st.HTLCs {
-		if e.EmptyAt > 0 && (fundedSPKs[spk] || (forkAt >= 0 && e.EmptyAt >= forkAt) || tip < e.EmptyAt) {
+		if e.EmptyAt > 0 && effectiveEmptyHeight(e.EmptyAt, tip, forkAt, fundedSPKs[spk]) == 0 {
 			cp := *e
 			cp.EmptyAt = 0
 			st.HTLCs[spk] = &cp
 		}
 	}
 	for spk, o := range st.GatedOrders {
-		if o.EmptyAt > 0 && (fundedSPKs[spk] || (forkAt >= 0 && o.EmptyAt >= forkAt) || tip < o.EmptyAt) {
+		if o.EmptyAt > 0 && effectiveEmptyHeight(o.EmptyAt, tip, forkAt, fundedSPKs[spk]) == 0 {
 			cp := *o
 			cp.EmptyAt = 0
 			st.GatedOrders[spk] = &cp
 		}
 	}
-	if !scanned || tip <= 0 || medianTime <= 0 {
-		return nil
+	if !scanned || tip <= 0 {
+		return nil, nil
 	}
 	var deletedSPKs map[string]bool
 	markDeleted := func(spk string) {
@@ -326,23 +533,40 @@ func (s *Server) applyPlacementPrune(
 		}
 		deletedSPKs[spk] = true
 	}
-	pending, groups := pendingPlacements(st)
+	var touchedSPKs []string
+	touchedSeen := make(map[string]bool, len(htlcSnaps)+len(orderSnaps))
+	skippedSPKs := make(map[string]bool)
+	markTouched := func(spk string) {
+		if !touchedSeen[spk] {
+			touchedSeen[spk] = true
+			touchedSPKs = append(touchedSPKs, spk)
+		}
+	}
+
+	pts := inspectPlacementTransfers(st, -1, nil, spends, false)
 	for spk, snap := range htlcSnaps {
 		e, ok := st.HTLCs[spk]
-		if !ok || e.LockTxid != snap.lockTxid {
+		if !ok || e.LockTxid != snap.lockTxid || e.EmptyAt != effectiveEmptyHeight(snap.rawEmptyAt, tip, forkAt, fundedSPKs[spk]) {
+			skippedSPKs[spk] = true
 			continue
 		}
-		if int64(e.TSeq) >= medianTime || int64(e.TSeq) >= wallNow || pending.ownLockPending(e.LockTxid, e.ExtraLockTxids) {
+		isExpired := medianTime > 0 && int64(e.TSeq) < medianTime && int64(e.TSeq) < wallNow
+		isSpent := pts.htlcSpendHeight(e, spends) >= 0
+		wasEmpty := e.EmptyAt > 0
+		if (!isExpired && !isSpent && !wasEmpty) || pts.pending.ownLockPending(e.LockTxid, e.ExtraLockTxids) || pts.pending.claimPending(e.LockTxid, e.ExtraLockTxids) {
 			if e.EmptyAt != 0 {
 				cp := *e
 				cp.EmptyAt = 0
 				st.HTLCs[spk] = &cp
 			}
+			skippedSPKs[spk] = true
 			continue
 		}
-		if pending.ownerPending(groups, e.Asset, e.SellerAID) {
+		if pts.pending.ownerPending(pts.groups, e.Asset, e.SellerAID) {
+			skippedSPKs[spk] = true
 			continue
 		}
+		markTouched(spk)
 		if liveSPKs[spk] {
 			if e.EmptyAt != 0 {
 				cp := *e
@@ -362,20 +586,27 @@ func (s *Server) applyPlacementPrune(
 	}
 	for spk, snap := range orderSnaps {
 		o, ok := st.GatedOrders[spk]
-		if !ok || o.LockTxid != snap.lockTxid {
+		if !ok || o.LockTxid != snap.lockTxid || o.EmptyAt != effectiveEmptyHeight(snap.rawEmptyAt, tip, forkAt, fundedSPKs[spk]) {
+			skippedSPKs[spk] = true
 			continue
 		}
-		if int64(o.Expiry) >= medianTime || int64(o.Expiry) >= wallNow || pending.ownLockPending(o.LockTxid, o.ExtraLockTxids) {
+		isExpired := medianTime > 0 && int64(o.Expiry) < medianTime && int64(o.Expiry) < wallNow
+		isSpent := pts.orderSpendHeight(spk, o, spends) >= 0
+		wasEmpty := o.EmptyAt > 0
+		if (!isExpired && !isSpent && !wasEmpty) || pts.pending.ownLockPending(o.LockTxid, o.ExtraLockTxids) || pts.pending.orderSPKs[spk] {
 			if o.EmptyAt != 0 {
 				cp := *o
 				cp.EmptyAt = 0
 				st.GatedOrders[spk] = &cp
 			}
+			skippedSPKs[spk] = true
 			continue
 		}
-		if pending.ownerPending(groups, o.Asset, o.MakerAID) {
+		if pts.pending.ownerPending(pts.groups, o.Asset, o.MakerAID) {
+			skippedSPKs[spk] = true
 			continue
 		}
+		markTouched(spk)
 		if liveSPKs[spk] {
 			if o.EmptyAt != 0 {
 				cp := *o
@@ -393,7 +624,13 @@ func (s *Server) applyPlacementPrune(
 			markDeleted(spk)
 		}
 	}
-	return deletedSPKs
+	appliedSPKs := make([]string, 0, len(touchedSPKs))
+	for _, spk := range touchedSPKs {
+		if !skippedSPKs[spk] {
+			appliedSPKs = append(appliedSPKs, spk)
+		}
+	}
+	return appliedSPKs, deletedSPKs
 }
 
 // RunFollower tracks the chain: it confirms transfer records, and on a reorg
@@ -567,7 +804,7 @@ func (s *Server) followTick() error {
 		}
 	}
 
-	medianTime, wallNow, htlcSnaps, orderSnaps, liveSPKs, scannedSPKs, scanned := s.preparePlacementPrune(tip, tipHash, forkAt, fundedSPKs)
+	medianTime, wallNow, htlcSnaps, orderSnaps, liveSPKs, _, scanned := s.preparePlacementPrune(tip, tipHash, forkAt, confirmed, spends, fundedSPKs)
 	committed := false
 	if scanned {
 		defer func() {
@@ -590,6 +827,7 @@ func (s *Server) followTick() error {
 		}
 	}
 
+	var appliedSPKs []string
 	var deletedSPKs map[string]bool
 	if err := s.st.Update(func(st *store.State) error {
 		st.Height = tip
@@ -597,8 +835,8 @@ func (s *Server) followTick() error {
 		for i := range st.Transfers {
 			followRecord(&st.Transfers[i], forkAt, confirmed, spends)
 		}
+		appliedSPKs, deletedSPKs = s.applyPlacementPrune(st, tip, forkAt, spends, fundedSPKs, medianTime, wallNow, htlcSnaps, orderSnaps, liveSPKs, scanned)
 		st.Transfers = pruneReleased(st.Transfers, tip)
-		deletedSPKs = s.applyPlacementPrune(st, tip, forkAt, fundedSPKs, medianTime, wallNow, htlcSnaps, orderSnaps, liveSPKs, scanned)
 		return nil
 	}); err != nil {
 		return err
@@ -606,7 +844,7 @@ func (s *Server) followTick() error {
 	committed = true
 	if scanned {
 		s.clearPlacementScanBackoff()
-		s.recordPlacementScan(scannedSPKs, deletedSPKs, tip)
+		s.recordPlacementScan(appliedSPKs, deletedSPKs, tip)
 	}
 	return nil
 }

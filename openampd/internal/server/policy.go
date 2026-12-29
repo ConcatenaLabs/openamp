@@ -59,6 +59,13 @@ type movement struct {
 	// reclaim is the outpoint of the HTLC a claim spends: an earlier unmined
 	// claim of it is the same movement and is not counted beside this one.
 	reclaim string
+
+	// sellerOnly judges only the sender's own outflow rules (sender_frozen,
+	// pledged, lockin, velocity, vesting) over sellerSent atoms, independent of
+	// any recipient's identity, categories, or freeze status.
+	sellerOnly bool
+	sellerSent uint64
+	onlyIssuer bool
 }
 
 // same reports whether rec records the movement being judged.
@@ -277,6 +284,9 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 		}
 		height = st.Height
 	}
+	if m.sellerOnly && senderFrozenIn(st, sender) {
+		return nil, refuseCode("sender_frozen", "sender frozen")
+	}
 
 	// Accounts that spend from the sender's active key share one enclave, so
 	// the pledge, the velocity window and the vest are judged across all of
@@ -303,6 +313,9 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 	var sent uint64
 	for _, amt := range recipients {
 		sent += amt
+	}
+	if m.sellerOnly {
+		sent = m.sellerSent
 	}
 	leaving := sent + burned
 	v.recipients, v.sent, v.leaving = recipients, sent, leaving
@@ -355,7 +368,7 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 	senderIsPrimary := slices.Contains(rules.PrimaryAIDs, senderAID)
 
 	// Category gating (issuer exempt as conversion/redemption counterparty).
-	if len(rules.AllowedCategories) > 0 {
+	if !m.sellerOnly && len(rules.AllowedCategories) > 0 {
 		for _, aid := range recipientAIDs {
 			if aid == issuerAID {
 				continue
@@ -369,7 +382,7 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 	}
 
 	// Reg S category-deny windows (OA-3): only bind non-primary senders.
-	if !senderIsPrimary && len(rules.CategoryDenies) > 0 {
+	if !m.sellerOnly && !senderIsPrimary && len(rules.CategoryDenies) > 0 {
 		for _, aid := range recipientAIDs {
 			if aid == issuerAID {
 				continue
@@ -390,10 +403,13 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 
 	// Lock-in period: only binds non-primary senders (OA-3 scoping).
 	if !senderIsPrimary && rules.LockinUntilHeight > 0 && height < rules.LockinUntilHeight {
-		onlyIssuer := true
-		for aid := range recipients {
-			if aid != issuerAID {
-				onlyIssuer = false
+		onlyIssuer := m.onlyIssuer
+		if !m.sellerOnly {
+			onlyIssuer = true
+			for aid := range recipients {
+				if aid != issuerAID {
+					onlyIssuer = false
+				}
 			}
 		}
 		if !(onlyIssuer && rules.ConvertDuringLockin) {
@@ -424,14 +440,15 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 	}
 
 	// Holder cap, per-category caps and vesting need the holdings.
-	if rules.HolderCap > 0 || len(rules.Vesting) > 0 || len(rules.HolderCapsByCategory) > 0 {
+	needCapHoldings := !m.sellerOnly && (rules.HolderCap > 0 || len(rules.HolderCapsByCategory) > 0)
+	if needCapHoldings || len(rules.Vesting) > 0 {
 		if err := holdings(); err != nil {
 			return nil, err
 		}
 		balances := in.view.balances
 		// Holder caps count investors: the issuer is exempt (its enclave receives
 		// fee-conversion slices and redemptions), matching the category checks.
-		if rules.HolderCap > 0 {
+		if !m.sellerOnly && rules.HolderCap > 0 {
 			holders := map[string]bool{}
 			for _, set := range []map[string]uint64{balances, fl.arriving, recipients} {
 				for aid, atoms := range set {
@@ -453,7 +470,7 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 		// Per-category holder caps (OA-3): each holder's categories come from the
 		// registry; a distinct nonzero holder (existing, on its way or incoming)
 		// carrying the exact category token counts once against that category's cap.
-		if len(rules.HolderCapsByCategory) > 0 {
+		if !m.sellerOnly && len(rules.HolderCapsByCategory) > 0 {
 			for _, set := range []map[string]uint64{balances, fl.arriving, recipients} {
 				for aid := range set {
 					canon := groups.of(aid)
@@ -637,6 +654,17 @@ func (s *Server) decide(m *movement, c *commitment) (*verdict, *hold, error) {
 // approve judges m and records it as in flight.
 func (s *Server) approve(m *movement, c *commitment) (*verdict, *hold, error) {
 	return s.decide(m, c)
+}
+
+// checkSellerRules evaluates only the sender's own rules (sender_frozen,
+// pledged, lockin, velocity, vesting) for sent atoms at height, independent of
+// any recipient's registration, categories, holder-cap effect, or freeze state.
+func (s *Server) checkSellerRules(asset *store.Asset, sender *store.User, sent uint64, onlyIssuer bool, height int64) error {
+	_, _, err := s.decide(&movement{
+		asset: asset, sender: sender, height: height,
+		sellerOnly: true, sellerSent: sent, onlyIssuer: onlyIssuer,
+	}, nil)
+	return err
 }
 
 // pendingRecords names the asset's records that are in flight now.

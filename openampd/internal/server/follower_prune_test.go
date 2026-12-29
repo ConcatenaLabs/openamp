@@ -189,6 +189,16 @@ func (n *fakeFollowerNode) handler() http.Handler {
 				"height":    n.tip,
 				"unspents":  out,
 			})
+		case "listunspent":
+			writeRes([]any{})
+		case "getfeeexchangerates":
+			writeRes(map[string]uint64{oa4FeeID: 100000000})
+		case "decodescript":
+			writeRes(map[string]any{"address": "sqtestaddr"})
+		case "createblindedaddress":
+			writeRes("tsqb-test-conf")
+		case "createwallet", "loadwallet", "importaddress", "importblindingkey", "rescanblockchain":
+			writeRes(nil)
 		default:
 			writeErr(-32601, "unknown method "+req.Method)
 		}

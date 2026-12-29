@@ -115,6 +115,11 @@ func newOA3Server(t *testing.T) (*Server, *store.Store, *[]map[string]any) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("Content-Type", "application/json")
 		switch req.Method {
+		case "getfeeexchangerates":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]uint64{oa4FeeID: 100000000},
+				"error":  nil,
+			})
 		case "scantxoutset":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"result": map[string]any{"success": true, "unspents": scanUnspents},
@@ -156,10 +161,10 @@ func balanceUTXO(spk, assetID string) map[string]any {
 // refused.
 func TestOA3_PrimarySenderBypassesLockin(t *testing.T) {
 	s, st, _ := newOA3Server(t)
-	escrow := regUser(t, st, nil)      // per-offering escrow (primary)
-	investor := regUser(t, st, nil)    // non-issuer recipient
-	investor2 := regUser(t, st, nil)   // another non-primary sender
-	issuer := regUser(t, st, nil)      // issuer counterparty
+	escrow := regUser(t, st, nil)    // per-offering escrow (primary)
+	investor := regUser(t, st, nil)  // non-issuer recipient
+	investor2 := regUser(t, st, nil) // another non-primary sender
+	issuer := regUser(t, st, nil)    // issuer counterparty
 	setHeight(t, st, 500)
 
 	asset := oa3Asset(t, issuer.AID, store.Rules{

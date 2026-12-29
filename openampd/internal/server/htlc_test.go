@@ -19,13 +19,17 @@ type htlcFixture struct {
 	seller, buyer *store.User
 	other         *store.User
 	hash          [32]byte
+	sellerPayout  []byte
 	now           time.Time
 	tSeq          uint32
 }
 
+func intPtr(v int) *int { return &v }
+
 func newHTLCFixture(t *testing.T, rules store.Rules) *htlcFixture {
 	t.Helper()
 	s, st, _ := newOA3Server(t)
+	s.cfg.FeeSats = 100
 	f := &htlcFixture{s: s, st: st}
 	issuer := regUser(t, st, nil)
 	f.seller = regUser(t, st, []string{"kyc:eu"})
@@ -34,6 +38,7 @@ func newHTLCFixture(t *testing.T, rules store.Rules) *htlcFixture {
 	f.asset = oa3Asset(t, issuer.AID, rules)
 	putAsset(t, st, f.asset)
 	f.hash = sha256.Sum256([]byte("the buyer's secret"))
+	f.sellerPayout = mustHexBytes(oa3Xonly(t))
 	f.now = time.Unix(1_800_000_000, 0)
 	s.clock = func() time.Time { return f.now }
 	f.tSeq = uint32(f.now.Add(4 * time.Hour).Unix())
@@ -49,6 +54,12 @@ func (f *htlcFixture) htlcSpk(t *testing.T, buyer *store.User, hash [32]byte, tS
 	return tree.ScriptPubKey()
 }
 
+func (f *htlcFixture) potOut(t *testing.T, buyer *store.User, hash [32]byte, tSeq uint32, potValue uint64) *elements.TxOut {
+	t.Helper()
+	out, _ := buildPotOut(t, buyer, hash, tSeq, f.sellerPayout, oa4FeeID, potValue)
+	return out
+}
+
 func (f *htlcFixture) out(spk []byte, value uint64) *elements.TxOut {
 	return &elements.TxOut{
 		Asset: elements.ExplicitAsset(elements.MustHex32(f.asset.ID)), Value: elements.ExplicitValue(value),
@@ -56,12 +67,30 @@ func (f *htlcFixture) out(spk []byte, value uint64) *elements.TxOut {
 	}
 }
 
+func (f *htlcFixture) lockTxFor(t *testing.T, buyer *store.User, hash [32]byte, tSeq uint32, value uint64) *elements.Tx {
+	t.Helper()
+	return &elements.Tx{
+		Version: 2,
+		Out: []*elements.TxOut{
+			f.out(f.htlcSpk(t, buyer, hash, tSeq, value), value),
+			f.potOut(t, buyer, hash, tSeq, 500),
+		},
+	}
+}
+
 func (f *htlcFixture) lockTx(t *testing.T, value uint64) *elements.Tx {
-	return &elements.Tx{Version: 2, Out: []*elements.TxOut{f.out(f.htlcSpk(t, f.buyer, f.hash, f.tSeq, value), value)}}
+	t.Helper()
+	return f.lockTxFor(t, f.buyer, f.hash, f.tSeq, value)
 }
 
 func (f *htlcFixture) req() []htlcOutput {
-	return []htlcOutput{{Output: 0, BuyerAID: f.buyer.AID, Hash: hex.EncodeToString(f.hash[:]), TSeq: f.tSeq}}
+	return []htlcOutput{{
+		Output:   0,
+		BuyerAID: f.buyer.AID,
+		Hash:     hex.EncodeToString(f.hash[:]),
+		TSeq:     f.tSeq,
+		FeePot:   &feePotOutput{Output: intPtr(1), SellerProgram: hex.EncodeToString(f.sellerPayout)},
+	}}
 }
 
 func wantRefusal(t *testing.T, err error, code string) {
@@ -72,11 +101,11 @@ func wantRefusal(t *testing.T, err error, code string) {
 	}
 }
 
-// The lock: the HTLC its terms describe, for a registered buyer who could
-// receive it now, admitted as the seller's own coin.
+// The lock: the HTLC its terms describe, paired with its fee pot, for a
+// registered buyer who could receive it now, admitted as the seller's own coin.
 func TestHTLCLockAdmission(t *testing.T) {
 	f := newHTLCFixture(t, store.Rules{AllowedCategories: []string{"kyc:eu"}})
-	admitted, recs, err := f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req())
+	admitted, recs, err := f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,9 +127,10 @@ func TestHTLCLockAdmission(t *testing.T) {
 		{"a height t_seq", func(r []htlcOutput, tx *elements.Tx) { r[0].TSeq = 499_999_999 }, "htlc"},
 		{"t_seq too soon", func(r []htlcOutput, tx *elements.Tx) { r[0].TSeq = uint32(f.now.Add(90 * time.Minute).Unix()) }, "htlc"},
 		{"t_seq too far", func(r []htlcOutput, tx *elements.Tx) { r[0].TSeq = uint32(f.now.Add(8 * 24 * time.Hour).Unix()) }, "htlc"},
-		{"unregistered buyer", func(r []htlcOutput, tx *elements.Tx) { r[0].BuyerAID = strings.Repeat("cd", 20) }, "unregistered"},
+		{"unregistered buyer", func(r []htlcOutput, tx *elements.Tx) { r[0].BuyerAID = strings.Repeat("cd", 20) }, "htlc"},
 		{"the seller as buyer", func(r []htlcOutput, tx *elements.Tx) { r[0].BuyerAID = f.seller.AID }, "htlc"},
 		{"output out of range", func(r []htlcOutput, tx *elements.Tx) { r[0].Output = 3 }, "htlc"},
+		{"missing fee pot", func(r []htlcOutput, tx *elements.Tx) { r[0].FeePot = nil }, "htlc"},
 		{"another asset", func(r []htlcOutput, tx *elements.Tx) {
 			tx.Out[0].Asset = elements.ExplicitAsset(elements.MustHex32(strings.Repeat("99", 32)))
 		}, "htlc"},
@@ -109,33 +139,36 @@ func TestHTLCLockAdmission(t *testing.T) {
 		r := f.req()
 		tx := f.lockTx(t, 1000)
 		c.edit(r, tx)
-		_, _, err := f.s.admitHTLCOutputs(tx, f.asset, f.seller, r)
+		_, _, err := f.s.admitHTLCOutputs(tx, f.asset, f.seller, r, false)
 		if err == nil {
 			t.Fatalf("%s: admitted", c.name)
 		}
 		wantRefusal(t, err, c.code)
 	}
 
-	// A buyer who could not receive the asset now is refused at the lock, so
-	// nobody locks a coin no one can claim.
+	// A buyer who could not receive the asset now is refused coarsely at the
+	// lock, without leaking whether the buyer is frozen or ineligible.
 	noCat := regUser(t, f.st, nil)
 	r := f.req()
 	r[0].BuyerAID = noCat.AID
-	tx := &elements.Tx{Version: 2, Out: []*elements.TxOut{f.out(f.htlcSpk(t, noCat, f.hash, f.tSeq, 1000), 1000)}}
-	_, _, err = f.s.admitHTLCOutputs(tx, f.asset, f.seller, r)
-	wantRefusal(t, err, "category")
+	tx := f.lockTxFor(t, noCat, f.hash, f.tSeq, 1000)
+	_, _, noCatErr := f.s.admitHTLCOutputs(tx, f.asset, f.seller, r, false)
+	wantRefusal(t, noCatErr, "htlc")
 	if err := f.st.Update(func(x *store.State) error { x.Users[f.buyer.AID].Frozen = true; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req())
-	wantRefusal(t, err, "frozen")
+	_, _, frozenErr := f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req(), false)
+	wantRefusal(t, frozenErr, "htlc")
+	if strings.Contains(strings.ToLower(frozenErr.Error()), "frozen") || frozenErr.Error() != noCatErr.Error() {
+		t.Fatalf("buyer freeze refusal leaked status: frozen=%q vs nocat=%q", frozenErr.Error(), noCatErr.Error())
+	}
 }
 
 // The claim: one HTLC of the sender's, before the cut-off, its whole amount
 // to its buyer's enclave and nowhere else.
 func TestHTLCClaim(t *testing.T) {
 	f := newHTLCFixture(t, store.Rules{})
-	_, recs, err := f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req())
+	_, recs, err := f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,8 +238,8 @@ func TestHTLCLegacyLockRefusedButExistingLegacyClaimAllowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacySpk := legacyTree.ScriptPubKey()
-	legacyLock := &elements.Tx{Version: 2, Out: []*elements.TxOut{f.out(legacySpk, 1000)}}
-	if _, _, err := f.s.admitHTLCOutputs(legacyLock, f.asset, f.seller, f.req()); err == nil {
+	legacyLock := &elements.Tx{Version: 2, Out: []*elements.TxOut{f.out(legacySpk, 1000), f.potOut(t, f.buyer, f.hash, f.tSeq, 500)}}
+	if _, _, err := f.s.admitHTLCOutputs(legacyLock, f.asset, f.seller, f.req(), false); err == nil {
 		t.Fatal("new lock using legacy unguarded HTLC SPK was admitted")
 	} else {
 		wantRefusal(t, err, "htlc")
@@ -242,7 +275,7 @@ func TestHTLCLegacyLockRefusedButExistingLegacyClaimAllowed(t *testing.T) {
 // other unconfirmed record at its expiry (#49).
 func TestHTLCReclaimVelocity(t *testing.T) {
 	f := newHTLCFixture(t, store.Rules{VelocityMaxAtoms: 1500, VelocityWindowBlocks: 100})
-	_, recs, err := f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req())
+	_, recs, err := f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +392,7 @@ func TestHTLCReclaimVelocity(t *testing.T) {
 func TestTwinHTLCClaimsKeepTheirRecords(t *testing.T) {
 	f := newHTLCFixture(t, store.Rules{VelocityMaxAtoms: 10_000, VelocityWindowBlocks: 100})
 	f.s.signer = stubPolicySigner{}
-	_, recs, err := f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req())
+	_, recs, err := f.s.admitHTLCOutputs(f.lockTx(t, 1000), f.asset, f.seller, f.req(), false)
 	if err != nil {
 		t.Fatal(err)
 	}

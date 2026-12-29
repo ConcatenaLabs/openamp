@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ConcatenaLabs/openamp/openampd/internal/elements"
 	"github.com/ConcatenaLabs/openamp/openampd/internal/store"
 )
 
@@ -200,14 +199,19 @@ func TestPledge_ConcurrentPledgesShareOneBalance(t *testing.T) {
 	}
 }
 
-// An HTLC's buyer is refused when another account on its key is frozen, and
-// when that key is the seller's.
+// An HTLC's buyer is refused coarsely when another account on its key is
+// frozen, and refused when that key is the seller's.
 func TestSharedEnclave_HTLCBuyer(t *testing.T) {
 	f := newHTLCFixture(t, store.Rules{})
 	lock := func(buyer *store.User) error {
-		tx := &elements.Tx{Version: 2, Out: []*elements.TxOut{f.out(f.htlcSpk(t, buyer, f.hash, f.tSeq, 1000), 1000)}}
+		tx := f.lockTxFor(t, buyer, f.hash, f.tSeq, 1000)
 		_, _, err := f.s.admitHTLCOutputs(tx, f.asset, f.seller, []htlcOutput{{
-			BuyerAID: buyer.AID, Hash: hex.EncodeToString(f.hash[:]), TSeq: f.tSeq}})
+			Output:   0,
+			BuyerAID: buyer.AID,
+			Hash:     hex.EncodeToString(f.hash[:]),
+			TSeq:     f.tSeq,
+			FeePot:   &feePotOutput{Output: intPtr(1), SellerProgram: hex.EncodeToString(f.sellerPayout)},
+		}}, false)
 		return err
 	}
 	single, alias := sharedEnclave(t, f.st)
@@ -215,7 +219,11 @@ func TestSharedEnclave_HTLCBuyer(t *testing.T) {
 		t.Fatal(err)
 	}
 	setFrozen(t, f.st, single, true)
-	assertRefusal(t, lock(alias), "frozen")
+	err := lock(alias)
+	assertRefusal(t, err, "htlc")
+	if strings.Contains(strings.ToLower(err.Error()), "frozen") {
+		t.Fatalf("shared-enclave buyer refusal leaked freeze status: %v", err)
+	}
 	assertRefusal(t, lock(insertUser(t, f.st, []string{f.seller.Pubkeys[0], oa3Xonly(t)})), "htlc")
 }
 

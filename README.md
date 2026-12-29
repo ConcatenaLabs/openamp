@@ -167,19 +167,21 @@ claw  : <K_issuer> OP_CHECKSIGVERIFY <K_policy> OP_CHECKSIG
 
 `openampd/internal/elements/htlc.go` builds both; `tools/gen_htlc_vectors.py` checks them against the node's test framework.
 
-**Locking.** The seller co-signs its lock transaction through `POST /v1/cosign`, naming each HTLC output:
+**Locking.** The seller co-signs its lock transaction through `POST /v1/cosign`, naming each HTLC output and its paired fee pot:
 
 ```json
 {"tx": "...", "asset": "<id>", "sender_aid": "<seller>", "inputs": [0], "sender_sig": "<hex>",
- "htlc_outputs": [{"output": 0, "buyer_aid": "<buyer>", "hash": "<H hex>", "t_seq": 1794432408}]}
+ "htlc_outputs": [{"output": 0, "buyer_aid": "<buyer>", "hash": "<H hex>", "t_seq": 1794432408,
+                   "fee_pot": {"output": 1, "seller_program": "<32-byte v1 program hex>"}}]}
 ```
 
 An HTLC output is admitted only when all of these hold:
-- it is the script those terms, the asset and the output's own explicit amount describe;
-- the buyer is registered, not frozen, and could receive the amount now (the same rule check a co-sign runs);
+- it is a plain explicit output matching the script those terms, the asset and the output's own nonzero explicit amount describe (and every transaction output carrying an admitted HTLC script is listed in `htlc_outputs`);
+- `fee_pot` names a distinct plain explicit output in an accepted fee asset carrying at least one configured fee (`-feesats` at the node's rate), matching the guarded `FeePotTree` for the same `hash`, buyer key, `t_seq` and 32-byte v1 `seller_program`;
+- the buyer is registered, not frozen, and could receive the amount now (the same rule check a co-sign runs; on this HTLC lock path, buyer-side eligibility and freeze refusals answer coarsely with code `htlc` in HTTP responses and `/v1/log` while seller-side rule refusals keep their specific codes, keeping detailed buyer diagnostics in server-side logs only);
 - `t_seq` is a time between 2 hours and 7 days ahead, judged by this server's clock or the chain's median time past, whichever is later.
 
-The HTLC then counts as the seller's own coin in every balance, holder count and rule. The lock is logged (`htlc-lock`).
+The HTLC then counts as the seller's own coin in every balance, holder count and rule until claimed or pruned. Spent, released, and expired empty HTLC and gated-order records are pruned automatically by the chain follower once empty past the reorg window. The lock is logged (`htlc-lock`).
 
 **Claiming.** The buyer asks for the claim's policy signature through the same endpoint, naming the HTLC:
 

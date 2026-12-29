@@ -44,8 +44,8 @@ sys.dont_write_bytecode = True
 
 import swap_htlc as base  # noqa: E402
 from swap_htlc import (  # noqa: E402
-    FEE, HOUR, ISSUER_TOKEN, NONFINAL, NUMS, REPO, control, fill_leaf, htlc_tap, new_issuance,
-    sender_sig, sized,
+    FEE, HOUR, ISSUER_TOKEN, NONFINAL, NUMS, POT, REPO, control, fill_leaf, htlc_tap, new_issuance,
+    pot_tap, sender_sig, sized,
 )
 from test_framework.key import compute_xonly_pubkey, generate_privkey, sign_schnorr  # noqa: E402
 from test_framework.messages import (  # noqa: E402
@@ -129,6 +129,7 @@ class GatedOrderE2E(base.SwapHTLCE2E):
         secret = sha256(b"gated e2e secret")
         H = sha256(secret)
         htlc = htlc_tap(H, x["buyer"], policy_x, issuer_x, expiry, seller_prog, self.A, HTLC)
+        pot = pot_tap(H, x["buyer"], expiry, 1, maker_payout, self.BTC, POT)
         # The seller's ordinary SeqDEX bid for the asset, into its enclave.
         bid_leaf = fill_leaf(self.BTC, self.A, 1, 1000, 1000, seller_prog)
         bid_tap = taproot_construct(NUMS, [("fill", CScript(bid_leaf)),
@@ -137,13 +138,15 @@ class GatedOrderE2E(base.SwapHTLCE2E):
 
         # -- placement ---------------------------------------------------------------
         outs = [self.asset_out(order.scriptPubKey, ORDER), self.asset_out(htlc.scriptPubKey, HTLC),
-                self.asset_out(enclave["seller"], 1000 - ORDER - HTLC)]
+                self.asset_out(enclave["seller"], 1000 - ORDER - HTLC),
+                self.btc_out(pot.scriptPubKey, POT)]
         place, spent = self.with_fee([seller_coin], outs)
         _, cs = self.api("POST", "/v1/cosign", {
             "tx": place.serialize().hex(), "asset": asset, "sender_aid": aids["seller"], "inputs": [0],
             "sender_sig": sender_sig(keys["seller"], place),
             "order_outputs": [{"output": 0, "fill": fill.hex(), "expiry": expiry}],
-            "htlc_outputs": [{"output": 1, "buyer_aid": aids["buyer"], "hash": H.hex(), "t_seq": expiry}],
+            "htlc_outputs": [{"output": 1, "buyer_aid": aids["buyer"], "hash": H.hex(), "t_seq": expiry,
+                              "fee_pot": {"output": 3, "seller_program": maker_payout.hex()}}],
         })
         entry = cs["sigs"][0]
         place.wit.vtxinwit[0].scriptWitness.stack = [bytes.fromhex(entry["policy_sig"]),
