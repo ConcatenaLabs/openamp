@@ -847,13 +847,17 @@ func TestCosignBroadcast_UnansweredPreservesHTLCAndDeadlinesRechecked(t *testing
 			t.Fatal(err)
 		}
 		htlcSpk := hex.EncodeToString(htree.ScriptPubKey())
+		potOut, potProgHex := buildPotOut(t, buyer, h, tSeq, mustHexBytes(oa3Xonly(t)), oa4FeeID, 500)
 
 		lockTx := &elements.Tx{Version: 2}
 		lockTx.In = []*elements.TxIn{{Prevout: coin, Sequence: 0xffffffff}}
-		lockTx.Out = []*elements.TxOut{{
-			Asset: elements.ExplicitAsset(elements.MustHex32(f.asset.ID)), Value: elements.ExplicitValue(100),
-			Nonce: elements.NullNonce(), ScriptPubKey: htree.ScriptPubKey(),
-		}}
+		lockTx.Out = []*elements.TxOut{
+			{
+				Asset: elements.ExplicitAsset(elements.MustHex32(f.asset.ID)), Value: elements.ExplicitValue(100),
+				Nonce: elements.NullNonce(), ScriptPubKey: htree.ScriptPubKey(),
+			},
+			potOut,
+		}
 		lockTx.NormalizeWitness()
 
 		spent := []*elements.SpentOutput{{
@@ -875,7 +879,10 @@ func TestCosignBroadcast_UnansweredPreservesHTLCAndDeadlinesRechecked(t *testing
 			"inputs": []int{0}, "broadcast": true,
 			"user_sigs":  map[string]string{"0": hex.EncodeToString(uSig)},
 			"expires_at": later, "expiry_sig": hex.EncodeToString(eSig),
-			"htlc_outputs": []map[string]any{{"output": 0, "buyer_aid": buyer.AID, "hash": hex.EncodeToString(h[:]), "t_seq": tSeq}},
+			"htlc_outputs": []map[string]any{{
+				"output": 0, "buyer_aid": buyer.AID, "hash": hex.EncodeToString(h[:]), "t_seq": tSeq,
+				"fee_pot": map[string]any{"output": 1, "seller_program": potProgHex},
+			}},
 		})
 		if code != 409 {
 			t.Fatalf("unanswered broadcast: got %d %s, want 409", code, body)
@@ -913,12 +920,14 @@ func TestCosignBroadcast_UnansweredPreservesHTLCAndDeadlinesRechecked(t *testing
 		}
 		htlcSpk := hex.EncodeToString(htree.ScriptPubKey())
 		ordSpk := hex.EncodeToString(otree.ScriptPubKey())
+		potOut, potProgHex := buildPotOut(t, buyer, h, tSeq, mustHexBytes(oa3Xonly(t)), oa4FeeID, 500)
 
 		placeTx := &elements.Tx{Version: 2}
 		placeTx.In = []*elements.TxIn{{Prevout: coin, Sequence: 0xffffffff}}
 		placeTx.Out = []*elements.TxOut{
 			{Asset: elements.ExplicitAsset(elements.MustHex32(f.asset.ID)), Value: elements.ExplicitValue(60), Nonce: elements.NullNonce(), ScriptPubKey: htree.ScriptPubKey()},
 			{Asset: elements.ExplicitAsset(elements.MustHex32(f.asset.ID)), Value: elements.ExplicitValue(40), Nonce: elements.NullNonce(), ScriptPubKey: otree.ScriptPubKey()},
+			potOut,
 		}
 		placeTx.NormalizeWitness()
 
@@ -941,7 +950,10 @@ func TestCosignBroadcast_UnansweredPreservesHTLCAndDeadlinesRechecked(t *testing
 			"inputs": []int{0}, "broadcast": true,
 			"user_sigs":  map[string]string{"0": hex.EncodeToString(uSig)},
 			"expires_at": later, "expiry_sig": hex.EncodeToString(eSig),
-			"htlc_outputs":  []map[string]any{{"output": 0, "buyer_aid": buyer.AID, "hash": hex.EncodeToString(h[:]), "t_seq": tSeq}},
+			"htlc_outputs": []map[string]any{{
+				"output": 0, "buyer_aid": buyer.AID, "hash": hex.EncodeToString(h[:]), "t_seq": tSeq,
+				"fee_pot": map[string]any{"output": 2, "seller_program": potProgHex},
+			}},
 			"order_outputs": []map[string]any{{"output": 1, "fill": hex.EncodeToString(fillScript), "expiry": expiry}},
 		})
 		if code != 409 {
