@@ -5,7 +5,7 @@ repository. A transfer from a 2-of-2 enclave requires the holder's signature
 and the server's threshold (FROST) policy signature. The policy key also gates
 claims on [swap HTLCs](README.md#swap-htlcs-a-restricted-asset-for-on-chain-btc)
 and fills of [gated orders](README.md#gated-orders-a-resting-offer-to-sell-a-restricted-asset).
-Only a timed refund to the original holder's enclave is keyless. Confidentiality is
+Only a timed refund returning the entire remaining amount to the original holder's enclave is keyless. Confidentiality is
 opt-in per transfer, exactly as for any other Sequentia asset. Trustless,
 consensus-enforced containment is a different tier with different trade-offs:
 it is [OpenDAMP](https://github.com/ConcatenaLabs/opendamp), elected per asset at
@@ -26,7 +26,7 @@ Grounding docs: [`02-open-fee-market.md`](https://github.com/ConcatenaLabs/Seque
 
 ## 0. One paragraph
 
-OpenAMP is an open-source, self-hostable equivalent of Blockstream's AMP2 for Sequentia: issuers manage regulated assets (securities, funds, bonds) whose every transfer requires co-signature from an issuer-controlled policy server, with KYC whitelisting, categories, velocity limits, vesting, freezing, distributions, clawback, and auditor reports. Ordinary transfers pay 2-of-2 taproot enclaves (holder key + policy key). The policy key is a FROST threshold, so freeing the asset requires compromising a quorum of signers, not one machine. The asset ID cryptographically commits to the policy key through the issuance contract hash, so the asset-to-policy binding is verifiable by anyone with no consensus change and no node state. Confidentiality is opt-in per transfer with the same one-flag ease as for any Sequentia asset: the amounts and asset tags are blinded to outside observers, while the policy server holds the blinding keys and therefore always sees who owns what. A restricted asset never appears in a fee output (so it can never leak into a block producer's coinbase); fees ride in an ordinary asset, and a holder who owns only the restricted asset pays through atomic in-transaction fee conversion with the issuer or any registered broker.
+OpenAMP is an open-source, self-hostable equivalent of Blockstream's AMP2 for Sequentia: issuers manage regulated assets (securities, funds, bonds) whose transfers require co-signature from an issuer-controlled policy server (with only timed refunds returning the entire remaining amount to the original holder's enclave remaining keyless), with KYC whitelisting, categories, velocity limits, vesting, freezing, distributions, clawback, and auditor reports. Ordinary transfers pay 2-of-2 taproot enclaves (holder key + policy key). The policy key is a FROST threshold, so freeing the asset requires compromising a quorum of signers, not one machine. The asset ID cryptographically commits to the policy key through the issuance contract hash, so the asset-to-policy binding is verifiable by anyone with no consensus change and no node state. Confidentiality is opt-in per transfer with the same one-flag ease as for any Sequentia asset: the amounts and asset tags are blinded to outside observers, while the policy server holds the blinding keys and therefore always sees who owns what. A restricted asset never appears in a fee output (so it can never leak into a block producer's coinbase); fees ride in an ordinary asset, and a holder who owns only the restricted asset pays through atomic in-transaction fee conversion with the issuer or any registered broker.
 
 ---
 

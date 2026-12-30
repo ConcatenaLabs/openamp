@@ -216,9 +216,12 @@ The policy server enforces eligibility; the following are platform-layer records
 
 ### 2.8 Which scripts can hold a restricted asset?
 
-A plain HTLC or plain covenant order cannot hold a restricted asset because it allows a transfer without the policy server's signature. If every spend path of a hash-locked script or covenant order requires the asset's policy key, the policy server can admit the script and treat its balance like an enclave holding.
+A plain HTLC or plain covenant order cannot hold a restricted asset because it allows a transfer without the policy server's signature. `openampd` admits only the two concrete trade scripts verified against declared terms (`admitHTLCOutputs` and `admitOrderOutputs`) and treats their balances like enclave holdings:
 
-`openampd` verifies the script against the declared terms (`admitHTLCOutputs` and `admitOrderOutputs`). Its two supported trade scripts make a narrow exception for refunds. The Swap HTLC (2.4b) requires a policy signature on each claim. A [gated order](../README.md#gated-orders-a-resting-offer-to-sell-a-restricted-asset) checks the policy signature before executing the fill covenant (`GatedFillLeaf` in `openampd/internal/elements/gated.go`). Both require the policy key for any clawback. Only the timed refund is keyless, and it must return the entire remaining amount to the original holder's enclave.
+- **Swap HTLC (2.4b):** requires the policy key on every claim and any optional clawback.
+- **Gated order ([README](../README.md#gated-orders-a-resting-offer-to-sell-a-restricted-asset)):** checks the policy key before executing the fill covenant (`GatedFillLeaf` in `openampd/internal/elements/gated.go`) and on any optional clawback.
+
+In both scripts, only the timed refund is keyless, and only when it returns the entire remaining amount to the original holder's enclave.
 
 **Restricted assets never go to Lightning or the Ark.** They stay on the Sequentia chain.
 
