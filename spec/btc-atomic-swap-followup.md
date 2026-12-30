@@ -1,16 +1,21 @@
 # Followup: atomic BTC to restricted-asset swaps via adaptor signatures
 
-**Superseded, not to be built.** The swap HTLC in the README ("Swap HTLCs") replaces this design. It is a hash lock and a keyless refund in script, built on the hash-locked swap SeqDEX already runs, with no new cryptography. This design's latched reservation lets a buyer keep both legs (openamp #50). It stays here as the record of why it was not built.
+> [!CAUTION]
+> **DO NOT BUILD the latched reservation construction (sections 3 and 6).** It breaks atomicity and lets the buyer keep both legs ([#50](https://github.com/ConcatenaLabs/openamp/issues/50)).
+>
+> 1. Before `T_resv`, the buyer obtains the policy co-signature for `TX_asset` and withholds the transaction. The latch permanently blocks the seller's reclaim. The co-signed transaction does not expire.
+> 2. After `T_btc_refund`, the buyer refunds the BTC through the CLTV path and waits for the refund to confirm.
+> 3. The buyer then broadcasts `TX_asset` and receives the asset. This reveals `t` only after the BTC output has been spent. Even an online seller loses the asset without payment.
 
-**This is a followup to `spec/venue-wallet-integration.md`, section 2.4b.** It specifies the "true atomicity" path that 2.4b names as an open design item. Read 2.4b first; this document assumes its vocabulary (enclave, AID, `/v1/cosign`, the 2-of-2 transfer leaf, why a restricted leg can never sit in an HTLC output). Audience: the agent building SeqDEX restricted-asset markets and the SWK/wallet work behind them. Status: a design specification to implement, not yet built. Every openampd claim carries a code reference into `~/openamp/openampd`.
+**Replacement design.** The [implemented Swap HTLC](../README.md#swap-htlcs-a-restricted-asset-for-on-chain-btc) replaces this proposal for on-chain BTC. The BTC payer holds the secret. To claim the asset, the buyer must reveal the preimage that satisfies the hash lock and provide signatures from both the buyer and the policy server. There is no latch. In the README, "the seller can reclaim" means that after `T_seq` (the Swap HTLC's Sequentia-side timelock), anyone can trigger the keyless refund of the unspent asset, returning the full amount only to the seller's enclave, even if the policy server previously co-signed a claim.
 
-The goal: a buyer holding native Bitcoin (parent chain, testnet4) acquires a SeqPal-managed restricted asset in a trade that is atomic (either both legs happen or neither), with no trusted swap escrow, no change to the enclave script, and eligibility still enforced by the policy server. Payment is orthogonal to eligibility: the policy server constrains who may hold the asset, never what the buyer paid with.
-
-Sections 1 through 10 specify the on-chain BTC case and were adversarially verified. Section 11 extends the same machinery to Lightning BTC over a hold-invoice bridge, because a SeqDEX normally lets Lightning buy unrestricted assets and buyers will expect the same for restricted ones; the asset leg is the stable primitive and the BTC leg is the pluggable rail. Section 12 is the open questions.
+**Historical record only.** The unbuilt proposal below followed [venue wallet integration](venue-wallet-integration.md), section 2.4b. All steps, requirements and acceptance criteria below are superseded, including the Lightning extension.
 
 ---
 
-## 1. Why this is not an HTLC swap, and what replaces the hashlock
+## 1. Superseded premise: why this was not an HTLC swap, and what replaced the hashlock
+
+> The [Swap HTLC](../README.md#swap-htlcs-a-restricted-asset-for-on-chain-btc) overturned the premise below that a restricted asset can never sit in a hash-locked output. The README covers on-chain BTC only and provides no replacement for the Lightning extension in section 11.
 
 A restricted asset may only ever land on a registered enclave scriptPubKey (`transfer.go:62`, "restricted asset to an out-of-enclave destination"; OP_RETURN burn is the only other legal form). A hash-locked output is not an enclave, so the classic BTC-against-ordinary-asset HTLC swap cannot carry the restricted leg. Adaptor signatures replace the hashlock: they need no script support at all, so the enclave script is untouched and the coupling lives entirely in the signatures.
 
@@ -20,20 +25,20 @@ Both chains use Schnorr, so both legs use BIP340 Schnorr adaptor signatures unif
 
 ---
 
-## 2. The construction
+## 2. Superseded construction
 
 ### 2.1 Roles and the single secret
 
 - **Buyer** holds BTC, wants the asset. Must already be a registered, eligible AID (eligibility is checked at cosign time, section 4).
 - **Seller** holds the asset in their enclave, wants BTC.
-- **Secret** `t` with adaptor point `T = t*G`. The buyer generates `t` and reveals it by claiming the asset, but only after the gated exchange of 2.3 has given the seller a verified BTC-leg presignature; the ordering is what makes the reveal safe for the seller.
+- **Secret** `t` with adaptor point `T = t*G`. The buyer generates `t` and reveals it by claiming the asset, but only after the gated exchange of 2.3 has given the seller a verified BTC-leg presignature. This ordering cannot guarantee a timely reveal.
 
 ### 2.2 The two legs
 
 - **TX_asset** (Sequentia): spends the seller's enclave UTXO, delivers the asset to the buyer's enclave (plus a seller change enclave output if needed, plus an explicit fee input and output in an ordinary Sequentia asset, since cosigned transactions are self-fee-paid, 2.4). Its enclave input needs the seller's user signature and the policy signature. All outputs must be transparent and enclave-shaped (2.4).
 - **TX_pay** (Bitcoin): spends the buyer's BTC funding output, pays the seller. Its input needs the buyer's signature.
 
-### 2.3 Adaptor coupling, and the exchange ordering that makes it safe
+### 2.3 Proposed exchange order (flawed)
 
 The coupling: the buyer generates `t` and can complete the seller's asset-leg adaptor signature `b̂` to a valid user signature `b = complete(b̂, t)`; the seller cannot complete the buyer's BTC-leg adaptor signature `â` until `t` becomes public, which happens when the buyer's completed `b` lands on-chain (the seller then computes `t = extract(b, b̂)`).
 
@@ -43,34 +48,28 @@ The ORDER of exchange is load-bearing, not cosmetic. The buyer already holds `t`
 2. Buyer funds the BTC output: a P2TR output spendable by the seller path (the completed `a = complete(â, t)`) OR by the buyer after `CLTV = T_btc_refund`. The buyer waits for this funding output to CONFIRM.
 3. Buyer sends the seller `T` and the BTC-leg adaptor signature `â`.
 4. Seller GATES on all of: `adaptorVerify(K_buyer, tx_pay_sighash, T, â)` passes; TX_pay pays the agreed amount to the seller; the funding output is on-chain and confirmed with the seller path spendable only via `complete(â, t)`. Seeing the TX_pay template is not enough; the seller must hold a verified `â` over a confirmed output. Only if every check passes does the seller proceed.
-5. Seller places the reservation (section 6) on the enclave UTXO for the exact TX_asset, and only now releases the asset-leg adaptor signature `b̂` to the buyer.
-6. Buyer completes `b = complete(b̂, t)`, requests the claim-time policy cosign for the reserved TX_asset (section 3), assembles the witness `[policy_sig, b, leaf, control]` bottom to top (2.4), broadcasts TX_asset, receives the asset. The completed `b` is now on-chain.
+5. Seller places the superseded reservation (section 6) on the enclave UTXO for the exact TX_asset, and only now releases the asset-leg adaptor signature `b̂` to the buyer.
+6. Buyer completes `b = complete(b̂, t)`, requests the claim-time policy cosign for the reserved TX_asset (flawed latch in section 3), assembles the witness `[policy_sig, b, leaf, control]` bottom to top (2.4), broadcasts TX_asset, receives the asset. The completed `b` is now on-chain.
 7. Seller extracts `t = extract(b, b̂)`, completes `a = complete(â, t)`, broadcasts TX_pay, receives the BTC, before `T_btc_refund` (this is a real seller-liveness duty, section 5).
 
-Atomicity, given this ordering: the buyer cannot obtain the asset without publishing `b`, which reveals `t`; and the seller, having gated on a verified `â` over a confirmed funding output, can always complete `â` with that `t`. If the buyer never claims, `t` is never revealed, the seller cannot complete `â`, and both parties keep their original coins (subject to the refund paths and the seller-liveness caveat in section 5). No third party holds funds or learns the swap secret.
+**Why the ordering fails.** Step 6 combines two independent actions. The buyer can obtain the co-signature immediately and delay broadcast indefinitely. A verified `â` in step 4 is useless once the refund spends the BTC output.
 
 ---
 
-## 3. Two problems the naive version has, and the design that removes them
+## 3. Superseded and flawed: claim-time co-signing with a latched reservation
 
 If the seller obtains the policy signature at SETUP time and hands the whole bundle to the buyer, two real defects follow, both verified in code:
 
 1. **Velocity pollution and griefing (Problem A).** Every `/v1/cosign` writes a velocity-counted `TransferRecord` with `Height: -1` (`transfer.go:729-731`), and the velocity window counts records with `rec.Height < 0` indefinitely (`transfer.go:123`). A cosign for a swap that is never broadcast therefore consumes the seller's velocity budget forever and can be used to grief a seller's own future transfers.
 2. **Encumbrance with no revocation (Problem B).** Once the buyer holds `b̂` plus the policy signature, the buyer can broadcast TX_asset at any time. The policy server cannot revoke a signature it already issued. The seller's only cancel is to double-spend their own enclave UTXO (a self-transfer, itself needing a cosign), which races the buyer's broadcast.
 
-**Recommended design: cosign at CLAIM time, not setup, with a policy-server reservation.** Do not obtain the policy signature during setup. Instead:
+The proposed reservation (section 6) would have restricted co-signing to the exact `TX_asset` before `T_resv`. The policy server would have checked eligibility and recorded velocity when the buyer requested the co-signature. At co-signing, the server would have permanently marked the outpoint as consumed, blocking seller reclaim before the buyer revealed `t`.
 
-- At setup the seller places a time-boxed RESERVATION on the enclave UTXO (section 6). openampd records it and, until the deadline, refuses to cosign any spend of that UTXO other than the exact reserved TX_asset. This gives the buyer a guaranteed claim window and removes the double-spend race away from the deadline boundary.
-- At claim time the buyer (the transaction is public; cosign is a public endpoint, 2.9) requests the policy signature for the exact reserved TX_asset. openampd cosigns it only before the deadline. Eligibility, freeze, lockup, holder-cap, and velocity are all checked fresh at this moment (`checkTransfer`, `transfer.go:20`).
-- The reservation is LATCHED, which closes the boundary race. The instant openampd cosigns the reserved TX_asset, it marks the outpoint CONSUMED and will never cosign a reclaim of it, even after the deadline. Without this latch there is a real hole: a TX_asset cosigned at `deadline - 1` remains broadcastable while the seller obtains a reclaim cosign at the deadline, and if the reclaim wins the mempool race the seller regains the asset AND, using the now-public `t`, completes `â` to also take the BTC, so the buyer loses principal. A stuck-but-still-owned enclave UTXO (if the buyer cosigns but never broadcasts) is an acceptable griefing outcome; a buyer losing principal is not. The reclaim path therefore opens ONLY for reservations that expired with no claim cosign ever issued.
-
-This resolves both problems. Problem A disappears because a cosign (and its velocity-counted record) happens only when the buyer actually claims, so abandoned swaps cost nothing. Problem B disappears because the policy server, not a mempool race, arbitrates the mutually exclusive outcomes (a claim cosign latches the outpoint consumed; a reclaim is possible only after expiry with no claim): every enclave spend needs the policy co-signature, so the policy server can enforce the timelock the scriptless enclave cannot. This is the elegant part: openampd supplies the refund-timelock semantics the enclave leaf lacks.
-
-The cost is a modest, well-contained openampd feature (section 6), a claim-time liveness requirement on the always-online policy server, and one genuine counterparty-liveness duty that remains on the seller: after `t` is revealed, the seller must claim the BTC within their window (section 5). The claim-time-cosign design removes the ENCUMBRANCE and velocity problems; it does not remove the seller's need to be online to collect once the asset has moved.
+**The latch confuses signing with spending.** The buyer can withhold the signed claim without revealing `t`. That still consumes velocity and blocks reclaim, even though the outpoint remains unspent. The buyer can wait for the BTC refund to confirm and then take the asset as described above.
 
 ---
 
-## 4. Eligibility, still enforced
+## 4. Eligibility under the superseded reservation
 
 At the claim-time cosign, `checkTransfer` runs against confirmed chain state: the buyer (recipient) must be a registered AID holding an allowed category, not frozen, and TX_asset must satisfy lockup, vesting, velocity, holder-cap, and category-deny rules (`transfer.go:20-167`). A swap to an ineligible buyer is refused at claim, exactly as any transfer would be. So a buyer must complete SeqPal ID registration and hold the right category before the swap can settle, and the swap inherits every restriction the asset carries. The BTC payment changes none of this.
 
@@ -78,41 +77,33 @@ At the claim-time cosign, `checkTransfer` runs against confirmed chain state: th
 
 ---
 
-## 5. Timelocks and the refund matrix
+## 5. Superseded deadlines and refund assumptions
 
-The BTC leg can carry native timelocks; the enclave leg cannot (its leaf is a fixed 2-of-2 with no timelock branch), which is why the policy-server reservation stands in for the enclave-side timelock.
+The proposal set `T_resv` in anchored Bitcoin height, earlier than the Bitcoin CLTV refund height `T_btc_refund`. The intended gap allowed the seller to observe `t`, wait for anchor depth (section 7) and confirm `TX_pay`.
 
-- **Buyer's BTC funding output** is a P2TR output spendable by (seller path: the completed adaptor signature `a`) OR (buyer refund: buyer's key after `CLTV = T_btc_refund`). If the swap never completes, the buyer reclaims their BTC after `T_btc_refund`.
-- **Seller's enclave UTXO** has no script timelock. The reservation deadline `T_resv` plays that role: before `T_resv` only the reserved TX_asset is cosignable; the reclaim opens only if `T_resv` passes with no claim cosign ever issued (section 3's latch). `T_resv` must be enforced against the ANCHORED Bitcoin height the Sequentia chain has committed to, NOT the raw Sequentia block height. This matters: Sequentia block production can stall (a documented condition), and anchoring couples reorgs, not block rate, so a `T_resv` keyed to raw Sequentia height would drift against Bitcoin wall-clock. During a stall a buyer could still be under `T_resv` in Sequentia height while `T_btc_refund` (a Bitcoin height) has already elapsed, claim the asset, and then also reclaim the BTC, taking both. Keying `T_resv` to anchored Bitcoin height keeps the two deadlines on one clock.
+| State at `T_resv` | Consequence under the flawed latch (section 3) |
+| --- | --- |
+| No claim co-signature issued | The seller can request a reclaim. The buyer can refund BTC after `T_btc_refund`. |
+| Claim broadcast | The seller must extract `t` and collect BTC before the buyer refunds it. |
+| Claim co-signed but withheld | The seller cannot reclaim or extract `t`. The buyer can refund BTC first and broadcast the claim later. |
 
-**Ordering.** Both deadlines are expressed in Bitcoin height so they move together. The buyer reveals `t` by claiming the asset before `T_resv`; the seller then claims BTC before `T_btc_refund`. Set `T_btc_refund` comfortably after `T_resv` so that, in the worst case where the buyer claims just before `T_resv`, the seller still has ample time to extract `t`, wait for adequate anchor depth on the reveal (section 7), and confirm TX_pay. The margin must cover Bitcoin confirmation time plus the anchor-depth buffer of section 7.
-
-**Residual risks, disclosed not hidden.** Two genuine loss cases exist; neither is a pure "each side refunds" case, and the venue must surface both:
-
-1. **Seller offline past the window.** The buyer holds a timing option (they choose when to reveal within `[setup, T_resv)`). If the buyer reveals `t` near `T_resv` and the seller is offline or slow, the buyer can wait past `T_btc_refund`, reclaim the BTC via the CLTV path, AND keep the already-claimed asset. The seller loses the asset. So the seller has a hard liveness duty (section 8): watch Sequentia for the reveal and get TX_pay confirmed before `T_btc_refund`. A mis-set margin or an offline seller loses the seller principal, not merely a race.
-2. **Reveal-window reorg** (section 7): a low-probability but nonzero principal-loss case.
-
-The margin between `T_resv` and `T_btc_refund` is a safety parameter, not a default, and must also dominate the maximum plausible Sequentia stall.
+No deadline margin or monitoring schedule fixes the last case. Only the time of co-signing is bounded.
 
 ---
 
-## 6. Required openampd feature: the swap reservation (OA-SWAP)
+## 6. Superseded and flawed: OA-SWAP reservation
 
-A new, optional openampd capability. Without it the swap still works via the degraded setup-time-cosign protocol, but with the Problem A and Problem B risks of section 3; with it the swap is clean. Fold it into the SeqPal overhaul's openampd change list as OA-SWAP (owner: whoever owns openampd; the SeqDEX agent depends on it but does not build it).
+The proposed `POST /v1/swap/reserve` would have bound a seller's outpoint to one exact `TX_asset` and an anchor-height deadline. The rejected rules were as follows.
 
-- `POST /v1/swap/reserve` (public; the seller proves control by signing a challenge with the enclave user key, as at order placement, 2.3): `{asset, seller_aid, outpoint, tx_asset_hex, deadline_anchor_height}`. openampd validates that `tx_asset_hex` spends exactly `outpoint` (the seller's enclave UTXO), that `outpoint` is confirmed-unspent and has NO other active reservation (reject overlapping reservations on one outpoint, which would otherwise let a seller oversell the same UTXO to two buyers), runs `checkTransfer` on it (so an ineligible or rule-violating swap is rejected at reservation, before any BTC is locked), records a reservation binding `outpoint` to `sha256(tx_asset_hex)` until `deadline_anchor_height` (a Bitcoin anchor height, section 5), and returns a reservation id. Idempotent per `(outpoint, tx_hash)`, but a DIFFERENT tx_hash on an already-reserved outpoint is rejected, not accepted as a second reservation.
-- **While reserved and before the deadline**, openampd refuses to cosign any spend of `outpoint` other than the exact reserved transaction (`handleCosign` gains a reservation check alongside its existing claimed-input validation, the loop over `req.Inputs` at `transfer.go:676-686`).
-- **On cosigning the reserved TX_asset**, openampd marks `outpoint` CONSUMED and will never cosign a reclaim of it, even after the deadline (the latch of section 3, which closes the boundary race).
-- **At the deadline with no claim cosign issued**, the reservation expires and the seller may cosign a reclaim of `outpoint`. Because a reservation is not a signature, letting it expire is safe; openampd never issued a signature it must revoke.
-- Reservations are visible in the transparency log (reserve, claim/consume, expire) so both parties and auditors can follow the swap, consistent with the log-anchoring model.
-- No held funds, no swap secret, no custody: openampd only decides which of two mutually exclusive spends of an already-restricted UTXO it will cosign, by deadline and latch. This is strictly less power than it already has over every enclave spend.
-- **Precondition:** this rides `POST /v1/cosign`, so the OA-7 unclaimed-enclave-input containment check (companion spec 2.5) is a precondition here too. It is live: `/v1/cosign` refuses a transaction whose unclaimed inputs spend this asset's enclaves (`transfer.go`, refusal `unclaimed enclave input`).
+- Before the deadline, the server would refuse to co-sign any competing spend.
+- Co-signing `TX_asset` would mark the outpoint consumed permanently, even without a broadcast. This is the flawed latch from section 3.
+- At expiry, the seller could reclaim only if the server had never co-signed the claim.
 
-**Interaction with velocity (fixes Problem A precisely).** With claim-time cosign, the velocity-counted `TransferRecord` is written only on the real claim (`transfer.go:729`), so an abandoned or expired reservation never touches velocity. Do not write a velocity record at reservation time.
+The server cannot revoke an issued signature. Refusing new claims at expiry leaves the withheld claim valid and the seller's reclaim blocked.
 
 ---
 
-## 7. Reorg interaction (a low-probability principal-loss window)
+## 7. Reorg interaction (superseded context; low-probability principal-loss window)
 
 Sequentia anchoring couples DEEP reorgs: every Sequentia block references a Bitcoin header, and an anchor-final Sequentia block does not reorg unless Bitcoin reorgs below its anchor. This partly helps a cross-chain swap, because a deep Bitcoin reorg tends to unwind both legs together rather than one in isolation. But it is not a full guarantee, and the naive "mostly a friend" reading is wrong in one specific window.
 
@@ -122,40 +113,41 @@ So the residual is a low-probability principal-loss case, not zero. Mitigations,
 
 ---
 
-## 8. What SWK and the wallet must provide
+## 8. Superseded wallet requirements
+
+> Requirement text that remains in sections 8, 9 and 11 (including MUST and "normative") is historical and no longer applies.
 
 Beyond the Part 1 wallet conformance in the main spec:
 
 - **BIP340 Schnorr adaptor-signature primitives** in SWK: `adaptorSign(privkey, sighash, T) -> â`, `adaptorComplete(â, t) -> sig`, `adaptorExtract(sig, â) -> t`, and `adaptorVerify(pubkey, sighash, T, â)`. This is a NEW, un-vendored, security-critical primitive (section 1): the vendored `secp256k1-zkp` 0.11.0 exposes an ECDSA adaptor only, and the BIP340 enclave leg cannot use it, so this must be built in-house on the vendored `schnorrsig` and point/scalar operations, with correct BIP340 nonce parity and negation (the parity handling is what makes `adaptorExtract` actually recover `t`), and independently audited, OR obtained by upgrading to a `secp256k1-zkp` release shipping a `schnorr_adaptor` module. Expose it through lwk_wasm and (later) lwk_bindings, deterministic where the base signer is (0.4(4)). Conformance vectors: adaptor sign/complete/extract round-trip; `adaptorVerify` accepts a valid `â` and rejects a tampered one; and a completed adaptor signature verifies byte-identically to a normal BIP340 signature under the same key and message (so consensus cannot tell them apart).
 - **`adaptorVerify` as the release gate (normative).** Per section 2.3, the seller MUST NOT create or release `b̂` until it has run `adaptorVerify(K_buyer, tx_pay_sighash, T, â)` to success AND confirmed TX_pay pays the agreed amount AND confirmed the buyer's BTC funding output is on-chain. Holding the TX_pay template is not sufficient; the seller must hold a verified `â` over a confirmed output.
 - **Swap-aware effect display.** The enclave-spend signing rule (0.4(3)) still binds: the SELLER, when creating `b̂`, must recompute TX_asset's sighash from the transaction and prevouts and display what it spends (their asset out); the BUYER, before broadcasting, verifies TX_asset delivers to their own enclave. Neither party ever blind-signs a bare digest, and an adaptor signature is not an exception: it commits to a specific transaction just as a normal signature does.
-- **Seller claim liveness (loses principal if neglected).** After the buyer reveals `t` (TX_asset seen on Sequentia), the seller's wallet MUST watch for the reveal, extract `t`, and get TX_pay confirmed before `T_btc_refund` (and, per section 7, ideally wait for anchor depth on the reveal first). This is the one counterparty-liveness duty the design does not remove: a seller that fails it can lose the asset while the buyer refunds the BTC (section 5).
-- **Refund-path management**: the buyer's wallet must track `T_btc_refund` and reclaim on timeout; the seller's wallet must track `T_resv` and reclaim the enclave UTXO after expiry if the buyer never claimed.
-
-The venue (SeqDEX settler) orchestrates the message flow (reservation, funding-output creation, adaptor-signature exchange, deadlines) but never holds either party's key and never learns `t`.
+- **Failed monitoring and refund assumptions.** The wallet could watch for the reveal and track both deadlines, but the flawed reservation could block reclaim without any visible claim (section 5).
 
 ---
 
-## 9. Acceptance criteria
+## 9. Superseded acceptance criteria
 
 1. A regtest end-to-end swap: buyer with testnet4 BTC and an eligible SeqPal ID acquires a restricted asset from a seller; a single secret couples the two legs; the buyer's asset claim reveals `t`; the seller claims BTC with the extracted `t`; both explorer transactions resolve, and eligibility was enforced at the claim cosign.
-2. Abort paths, each proven: buyer never claims (buyer refunds BTC at `T_btc_refund`, seller reclaims the enclave UTXO after `T_resv`, no velocity consumed); ineligible buyer (claim cosign returns 403, BTC refunds).
-3. OA-SWAP reservation proven: while reserved, a conflicting cosign of the reserved UTXO is refused; after the deadline, the reserved TX_asset is refused and the seller's reclaim is cosigned.
+2. Proposed abort paths: buyer never requests a claim co-signature (buyer refunds BTC at `T_btc_refund`, seller reclaims the enclave UTXO after `T_resv`, no velocity consumed); ineligible buyer (claim co-sign returns 403, BTC refunds).
+3. The proposed OA-SWAP expiry test covered only an unsigned claim. It missed the withheld co-signed claim in section 5.
 4. Adaptor-signature conformance vectors pass, and a completed adaptor signature is byte-indistinguishable from a normal BIP340 signature to consensus.
 5. Reorg behavior documented and, on regtest, a Bitcoin reorg that unwinds the BTC leg is shown to correlate with the Sequentia leg per anchoring; "settled" is gated on Bitcoin anchor depth.
 6. Lightning hold-invoice rail (section 11) proven on regtest with SeqLN: the seller's secret doubles as the Schnorr scalar and the Lightning preimage; the seller settling the invoice reveals the secret and the buyer claims the asset before the reservation deadline; the abort path (seller never settles) times out the held Lightning payment and expires the reservation. The buyer-eligibility-lapse case (11.2) is exercised and its chosen mitigation is proven.
 
-## 11. Lightning BTC as the payment rail
+## 11. Superseded Lightning extension using the flawed reservation
 
-A SeqDEX normally lets Lightning BTC buy unrestricted Sequentia assets through a submarine swap: the unrestricted asset sits in an on-chain HTLC that shares one hash with the Lightning payment, so paying the invoice reveals the preimage that unlocks the asset. That exact trick is unavailable for a restricted asset, for the same reason section 1 gives: the asset can never sit in a hash-locked output. The hold-invoice bridge below carries Lightning BTC instead, reusing the asset-leg primitive unchanged: the seller adaptor-signs their enclave user-half under point `T`, and the buyer completes it with the secret `t` (where `T = t*G`) and claims the asset before the reservation deadline (section 6). What differs from the on-chain case is only how the secret is generated and revealed.
+> The [Swap HTLC](../README.md#swap-htlcs-a-restricted-asset-for-on-chain-btc) overturned the assumption in section 1 and below that a restricted asset can never sit in a hash-locked output. The README covers on-chain BTC only and provides no replacement for this Lightning extension.
+
+A SeqDEX normally lets Lightning BTC buy unrestricted Sequentia assets through a submarine swap: the unrestricted asset sits in an on-chain HTLC that shares one hash with the Lightning payment, so paying the invoice reveals the preimage that unlocks the asset. That exact trick is unavailable for a restricted asset, for the same reason section 1 gives: the asset can never sit in a hash-locked output. The hold-invoice bridge below carries Lightning BTC instead, reusing the asset-leg primitive unchanged: the seller adaptor-signs their enclave user-half under point `T`, and the buyer completes it with the secret `t` (where `T = t*G`) and claims the asset before the reservation deadline (superseded section 6). What differs from the on-chain case is only how the secret is generated and revealed.
 
 ### 11.1 The hold-invoice bridge
 
-Lightning today locks payments to a hash preimage, not to a curve point, so the discrete-log adaptor secret and the Lightning secret must be the same 32 bytes. Generate `t` as a valid secp256k1 scalar (`t < n`, overwhelmingly the default) and use it twice: as the Schnorr adaptor scalar (`T = t*G`) and as the Lightning preimage (`H = sha256(t)`). Lightning's payee reveals the secret, so here the SELLER generates `t` and reveals it by settling the payment. This flips the on-chain role assignment (there the buyer generates `t`), which changes the risk profile, so read 11.2 before building.
+Lightning today locks payments to a hash preimage, not to a curve point, so the discrete-log adaptor secret and the Lightning secret must be the same 32 bytes. Generate `t` as a valid secp256k1 scalar (`t < n`, overwhelmingly the default) and use it twice: as the Schnorr adaptor scalar (`T = t*G`) and as the Lightning preimage (`H = sha256(t)`). Lightning's payee reveals the secret, so here the SELLER generates `t` and reveals it by settling the payment. This flips the on-chain role assignment (there the buyer generates `t`), which changes the risk profile, as discussed in 11.2.
 
 Flow:
 
-1. Seller reserves the enclave UTXO (OA-SWAP, section 6) for the exact TX_asset that delivers to the buyer, and gives the buyer the adaptor signature `b̂` for the seller's user-half under `T = t*G`. Handing `b̂` over early is safe in this direction, unlike the on-chain case, because the buyer does NOT hold `t` and cannot complete `b̂` until the seller settles (2.3's ordering hazard is a buyer-holds-`t` hazard, absent here).
+1. Seller reserves the enclave UTXO (superseded OA-SWAP, section 6) for the exact TX_asset that delivers to the buyer, and gives the buyer the adaptor signature `b̂` for the seller's user-half under `T = t*G`. Handing `b̂` over early is safe in this direction, unlike the on-chain case, because the buyer does NOT hold `t` and cannot complete `b̂` until the seller settles (2.3's ordering hazard is a buyer-holds-`t` hazard, absent here).
 2. Seller issues a Lightning HOLD invoice locked to `H = sha256(t)`.
 3. Buyer pays the invoice; the payment is held in-flight along the route, not yet captured.
 4. Seller settles the invoice by releasing `t`, capturing the BTC. The preimage `t` propagates back along the route to the buyer.
@@ -174,15 +166,10 @@ This is a real principal-loss case, not a timing race. Two ways to bound it, and
 
 Until one is chosen, the honest default is option 1 with the risk stated plainly.
 
-### 11.3 What is shared, and what still needs verifying
+### 11.3 What was shared
 
-Eligibility is enforced at the claim-time cosign regardless of rail (section 4): a Lightning-paying buyer must still be a registered, eligible SeqPal ID holder. Reorg exposure: the Lightning BTC leg settles off-chain, so it is not directly subject to a Bitcoin reorg, but the Sequentia asset claim is still anchored to Bitcoin, so the buyer must still gate "asset received" on Bitcoin anchor depth (section 7). The OA-SWAP reservation (with its consumed-latch) and the SWK adaptor-signature primitives (sections 6 and 8, including that the BIP340 Schnorr adaptor is a new in-house primitive, NOT vendored) are shared with the on-chain case; the only Lightning-specific additions are the hold-invoice coupling and the eligibility-lapse handling of 11.2. Because the on-chain construction was adversarially verified but this Lightning direction was specified afterward, it warrants its own adversarial verification pass (with attention to the settle-timing and eligibility-lapse cases) before it is built.
+Eligibility is enforced at the claim-time cosign regardless of rail (section 4): a Lightning-paying buyer must still be a registered, eligible SeqPal ID holder. Reorg exposure: the Lightning BTC leg settles off-chain, so it is not directly subject to a Bitcoin reorg, but the Sequentia asset claim is still anchored to Bitcoin, so the buyer must still gate "asset received" on Bitcoin anchor depth (section 7). This extension also depended on the flawed OA-SWAP latch (section 6). Its seller-held secret differs from the BTC payer's secret in the replacement design.
 
-## 12. Open questions for the implementing agent
+## 12. Retired implementation questions
 
-1. OA-SWAP ownership and timing: it is an openampd change outside the SeqDEX/SWK repos. Build the degraded setup-time-cosign version first (documenting its Problem A and B exposure on the market page) and depend on OA-SWAP for the clean version, or wait for OA-SWAP?
-2. Fee funding for TX_asset: the buyer supplies a small ordinary-Sequentia-asset fee input (they need a little of a Sequentia fee asset even when paying in BTC), or the seller funds the Sequentia fee out of proceeds, or fee-conversion is offered. Pick one and state it in the market UI.
-3. Multi-input seller enclaves: if a swap spends more than one seller enclave UTXO, the reservation and adaptor signatures cover each; confirm the batching and the per-input adaptor exchange.
-4. Deadline margin: both deadlines are pinned to Bitcoin anchor height (section 5, resolving the earlier open question). What remains is to set the concrete safety margin between `T_resv` and `T_btc_refund`: it must dominate the maximum plausible Sequentia stall AND the anchor-depth buffer of section 7. Pin a conservative default with a rationale.
-5. Whether the venue offers this only between two live wallets, or also supports a resting-order form where the seller pre-authorizes a reservation for a quoted price (note that a reservation ties up the seller's UTXO for its duration, so resting swap-orders have an inventory cost).
-6. Lightning eligibility-lapse mitigation (11.2): ship option 1 (short window plus disclosure, no openampd change, buyer bears a small residual freeze risk) or option 2 (extend OA-SWAP to pin recipient eligibility at reserve time, removing the buyer's exposure but weakening immediate-global-freeze for an in-flight reserved swap)? This is a policy call for whoever owns openampd; state the choice and disclose the residual honestly per 2.4b.
+The proposed rollout, fee funding, batching, deadline margins, resting orders and Lightning eligibility choices all assumed the superseded construction. Neither setup-time co-signing nor the latched reservation solves the withheld-claim problem.
