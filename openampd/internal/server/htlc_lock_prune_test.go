@@ -534,7 +534,7 @@ func TestHTLCLockDoesNotLeakBuyerFreezeStatus(t *testing.T) {
 
 	var canonicalCosignBody, canonicalCheckBody string
 	for i, tc := range cases {
-		// 1. Unauthenticated /v1/check must not leak freeze status or log anything.
+		// 1. Unauthenticated /v1/check must not leak freeze status or write to the transparency log.
 		_, req := makeLockReq(tc.targetAID, tc.scriptBuyer)
 		checkReq := map[string]any{
 			"tx":           req["tx"],

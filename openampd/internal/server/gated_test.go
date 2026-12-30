@@ -138,7 +138,11 @@ func TestGatedOrderFill(t *testing.T) {
 	}
 	call := func(tx *elements.Tx, sender *store.User, dry, broadcast bool) (int, string) {
 		w := httptest.NewRecorder()
-		f.s.handleOrderFill(w, tx, spent, f.asset, sender, []orderInput{{Input: 0}}, dry, broadcast, 0, "")
+		var chk *checkCaller
+		if dry {
+			chk = &checkCaller{}
+		}
+		f.s.handleOrderFill(w, tx, spent, f.asset, sender, []orderInput{{Input: 0}}, chk, broadcast, 0, "")
 		return w.Code, w.Body.String()
 	}
 	if code, body := call(fillTx(buyerSpk), f.seller, true, false); code != 200 || !strings.Contains(body, `"atoms":100`) {
@@ -147,7 +151,7 @@ func TestGatedOrderFill(t *testing.T) {
 	if code, _ := call(fillTx(buyerSpk), f.seller, false, false); code != 400 {
 		t.Fatalf("a fill without the broadcast: %d", code)
 	}
-	if code, body := call(fillTx(buyerSpk), f.buyer, true, false); code != 403 || !strings.Contains(body, "not the sender's order") {
+	if code, body := call(fillTx(buyerSpk), f.buyer, true, false); code != 403 || !strings.Contains(body, "transfer refused by policy (order)") {
 		t.Fatalf("someone else's order: %d %s", code, body)
 	}
 	noCat := regUser(t, f.st, nil)
@@ -214,7 +218,7 @@ func TestGatedOrderFillRecordsInputsWithoutExpiry(t *testing.T) {
 	takerExp := f.now.Add(5 * time.Minute).Unix()
 	takerSig := signFillExpiry(t, buyerPriv, tx, takerExp)
 	w := httptest.NewRecorder()
-	f.s.handleOrderFill(w, tx, spent, f.asset, f.seller, []orderInput{{Input: 0}}, false, true, takerExp, takerSig)
+	f.s.handleOrderFill(w, tx, spent, f.asset, f.seller, []orderInput{{Input: 0}}, nil, true, takerExp, takerSig)
 	if w.Code != 200 {
 		t.Fatalf("broadcast fill failed: %d %s", w.Code, w.Body.String())
 	}
@@ -299,7 +303,7 @@ func TestGatedOrderFillTakerSignedExpiry(t *testing.T) {
 
 	call := func(targetTx *elements.Tx, exp int64, sig string) (int, string) {
 		w := httptest.NewRecorder()
-		f.s.handleOrderFill(w, targetTx, spent, f.asset, maker, []orderInput{{Input: 0}}, false, true, exp, sig)
+		f.s.handleOrderFill(w, targetTx, spent, f.asset, maker, []orderInput{{Input: 0}}, nil, true, exp, sig)
 		return w.Code, w.Body.String()
 	}
 
@@ -411,7 +415,7 @@ func TestGatedOrderFillTakerSignedExpiry(t *testing.T) {
 		{"dry remainder-only", remOnlyTx, "deliver the restricted asset to an enclave"},
 	} {
 		w := httptest.NewRecorder()
-		f.s.handleOrderFill(w, tc.tx, spent, f.asset, maker, []orderInput{{Input: 0}}, true, false, 0, "")
+		f.s.handleOrderFill(w, tc.tx, spent, f.asset, maker, []orderInput{{Input: 0}}, &checkCaller{}, false, 0, "")
 		if w.Code != 400 || !strings.Contains(w.Body.String(), tc.want) {
 			t.Fatalf("%s: got %d %s, want 400 %q", tc.name, w.Code, w.Body.String(), tc.want)
 		}
