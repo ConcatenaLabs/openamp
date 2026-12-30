@@ -25,11 +25,13 @@ import (
 // enclave by the keyless refund leaf, which needs nothing from this server.
 
 const (
-	// claimCutoff: no claim is co-signed later than this before T_seq. The
-	// refund is keyless, so a claim revealed at the last moment could be beaten
-	// by it; an hour leaves a claim broadcast at the cut-off at least 40 blocks
-	// to confirm even at a 90-second slot, before the median time past (which
-	// the refund's lock is judged by) can pass T_seq.
+	// We stop co-signing claims at T_seq minus claimCutoff. Honest producers
+	// leave roughly an hour of blocks for a claim broadcast at the cut-off.
+	// Producers censoring the claim can stamp blocks up to two hours ahead.
+	// In about six consecutive blocks they can push median-time-past (the
+	// median of the last 11 block times) beyond T_seq, enabling the keyless
+	// refund. Wallets must claim as soon as the lock is final and treat the
+	// cut-off as a last resort.
 	claimCutoff = time.Hour
 	// minHTLCWindow: at the lock, T_seq must leave the buyer at least an hour
 	// to claim before the cut-off.
