@@ -39,7 +39,11 @@ deliberately refuses, and the wire formats it freezes.
   - `GET /v1/snapshots?asset=<id>[&seq=n]` (public): latest by default, exact
     version on request, 404 when unknown. The response carries the stored
     canonical bytes verbatim plus `issuer_sig` and the pinned `issuer_pub`,
-    so any client can re-verify offline.
+    so any client can re-verify offline. The top-level `issuer_update_key`
+    is the pinned issuer key. When the server has a configured chain, it
+    also returns `network` (`testnet` or `regtest`) and `genesis` (the block
+    hash in display order). All three fields sit outside `snapshot` and
+    are excluded from its hash and signature.
 
 - **The enforcement election plumbed through issuance**: `POST
   /v1/issuer/assets` accepts `"enforcement"` with values `"cosign"` and

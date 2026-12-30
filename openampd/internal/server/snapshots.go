@@ -168,13 +168,21 @@ func (s *Server) handleSnapshotGet(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 404, "no such snapshot")
 		return
 	}
-	httpJSON(w, map[string]any{
-		"asset":      assetID,
-		"seq":        ss.Seq,
-		"pi":         ss.Pi,
-		"hash":       ss.Hash,
-		"issuer_pub": ss.IssuerPub,
-		"issuer_sig": ss.IssuerSig,
-		"snapshot":   json.RawMessage(ss.Canonical),
-	})
+	// DAMP publication pins the issuer update key as the snapshot signer.
+	// Keep derivation inputs outside the signed canonical document.
+	resp := map[string]any{
+		"issuer_update_key": ss.IssuerPub,
+		"asset":             assetID,
+		"seq":               ss.Seq,
+		"pi":                ss.Pi,
+		"hash":              ss.Hash,
+		"issuer_pub":        ss.IssuerPub,
+		"issuer_sig":        ss.IssuerSig,
+		"snapshot":          json.RawMessage(ss.Canonical),
+	}
+	if s.genesis != ([32]byte{}) {
+		resp["network"] = s.chainNetwork()
+		resp["genesis"] = displayHash(s.genesis)
+	}
+	httpJSON(w, resp)
 }
