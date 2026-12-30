@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -285,6 +286,14 @@ func TestM2_SnapshotRoundTrip(t *testing.T) {
 	if code != 200 || got["seq"] != float64(1) || got["pi"] != snap1.Pi {
 		t.Fatalf("latest: %d %v", code, got)
 	}
+	if got["issuer_update_key"] != pubHex {
+		t.Fatalf("issuer_update_key = %v, want pinned key %s", got["issuer_update_key"], pubHex)
+	}
+	for _, field := range []string{"network", "genesis"} {
+		if _, ok := got[field]; ok {
+			t.Fatalf("unconfigured server returned %s", field)
+		}
+	}
 	// The served document re-verifies offline: canonical bytes -> Snapshot,
 	// Validate, then Verify against the pinned key the server returns.
 	rawSnap, _ := json.Marshal(got["snapshot"])
@@ -298,6 +307,31 @@ func TestM2_SnapshotRoundTrip(t *testing.T) {
 	}
 	if err := served.Verify(got["issuer_pub"].(string)); err != nil {
 		t.Fatalf("served snapshot signature: %v", err)
+	}
+
+	// Configuring the chain must leave the published bytes and hash intact.
+	s.genesis = [32]byte{1}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/snapshots?asset="+assetHex, nil))
+	var configured struct {
+		Snapshot               json.RawMessage
+		Hash, Network, Genesis string
+		IssuerUpdateKey        string `json:"issuer_update_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &configured); err != nil {
+		t.Fatal(err)
+	}
+	if configured.IssuerUpdateKey != pubHex || configured.Network != "regtest" ||
+		configured.Genesis != strings.Repeat("00", 31)+"01" {
+		t.Fatalf("configured snapshot metadata: %s", rec.Body.String())
+	}
+	canonical, err := snap1.CanonicalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(configured.Snapshot)
+	if !bytes.Equal(configured.Snapshot, canonical) || configured.Hash != hex.EncodeToString(hash[:]) {
+		t.Fatalf("published snapshot bytes or hash changed: %s", rec.Body.String())
 	}
 
 	// GET exact seq, and the 404s.

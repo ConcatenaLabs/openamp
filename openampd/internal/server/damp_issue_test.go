@@ -471,16 +471,19 @@ func TestDamp_FullIssuance(t *testing.T) {
 	}
 
 	// The genesis snapshot is retrievable through the ordinary endpoint.
-	req := httptest.NewRequest("GET", "/v1/snapshots?asset="+assetID, nil)
-	rec := httptest.NewRecorder()
-	s.handleSnapshotGet(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("GET /v1/snapshots: %d %s", rec.Code, rec.Body.String())
+	code, snapResp := getSnapshot(t, http.HandlerFunc(s.handleSnapshotGet), "?asset="+assetID)
+	if code != 200 || snapResp["pi"] != pi || fmt.Sprint(snapResp["seq"]) != "0" {
+		t.Fatalf("published snapshot is wrong: %d %v", code, snapResp)
 	}
-	var snapResp map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &snapResp)
-	if snapResp["pi"] != pi || fmt.Sprint(snapResp["seq"]) != "0" {
-		t.Fatalf("published snapshot is wrong: %v", snapResp)
+	if snapResp["issuer_update_key"] != asset.Damp.IssuerUpdateKey ||
+		snapResp["network"] != "regtest" || snapResp["genesis"] != displayHash(s.genesis) {
+		t.Fatalf("regtest snapshot metadata: %v", snapResp)
+	}
+	testnet := &Server{st: st, genesis: internalHash(sequentiaTestnetGenesis)}
+	code, exact := getSnapshot(t, http.HandlerFunc(testnet.handleSnapshotGet), "?asset="+assetID+"&seq=0")
+	if code != 200 || exact["issuer_update_key"] != asset.Damp.IssuerUpdateKey ||
+		exact["network"] != "testnet" || exact["genesis"] != sequentiaTestnetGenesis {
+		t.Fatalf("testnet snapshot metadata: %d %v", code, exact)
 	}
 	published, _ := snapResp["snapshot"].(map[string]any)
 	if published["tree"] != damp.TreeDMTv1 {
