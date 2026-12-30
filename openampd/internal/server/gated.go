@@ -108,13 +108,14 @@ func (s *Server) admitOrderOutputs(tx *elements.Tx, asset *store.Asset, sender *
 // the taker's signed expiry, co-signs its order input and broadcasts the
 // transaction. Every other input must arrive signed.
 func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent []*elements.SpentOutput, asset *store.Asset,
-	sender *store.User, ins []orderInput, dry, broadcast bool, expiresAt int64, expirySig string) {
+	sender *store.User, ins []orderInput, chk *checkCaller, broadcast bool, expiresAt int64, expirySig string) {
+	dry := chk != nil
 	refuse := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 			if !dry {
 				logRefusal("order-fill", s.st, map[string]any{"maker": sender.AID, "asset": asset.ID, "reason": pr.Reason})
 			}
-			httpErr(w, 403, "%v", pr)
+			s.answerRefusal(w, chk, "order-fill", sender, asset, tx.TxID(), pr)
 			return
 		}
 		httpErr(w, 502, "%v", err)

@@ -521,13 +521,14 @@ func (s *Server) htlcClaim(tx *elements.Tx, spent []*elements.SpentOutput, asset
 // later request for the same HTLC (a higher fee, after a stuck claim) is
 // judged without the earlier one's velocity record, and replaces it rather
 // than adding a second. The record stops counting at T_seq unless mined.
-func (s *Server) handleHTLCClaim(w http.ResponseWriter, tx *elements.Tx, spent []*elements.SpentOutput, asset *store.Asset, sender *store.User, ins []htlcInput, dry bool) {
+func (s *Server) handleHTLCClaim(w http.ResponseWriter, tx *elements.Tx, spent []*elements.SpentOutput, asset *store.Asset, sender *store.User, ins []htlcInput, chk *checkCaller) {
+	dry := chk != nil
 	refused := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 			if !dry {
 				logRefusal("htlc-claim", s.st, map[string]any{"seller": sender.AID, "asset": asset.ID, "reason": pr.Reason})
 			}
-			httpErr(w, 403, "%v", pr)
+			s.answerRefusal(w, chk, "htlc-claim", sender, asset, tx.TxID(), pr)
 			return
 		}
 		httpErr(w, 502, "%v", err)

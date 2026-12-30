@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math"
 	"net/http"
@@ -1363,10 +1364,47 @@ func sameFeeSignScope(before signedTxSnap, after *elements.Tx, feeInputs map[int
 
 func (s *Server) handleCosign(w http.ResponseWriter, r *http.Request) { s.cosign(w, r, false) }
 
-// handleCheck is POST /v1/cosign's dry run: the same body, every check, and
-// nothing signed, recorded or logged. A trade checks with it before any party
-// signs, so a refusal costs nobody a signature.
+// handleCheck runs the co-sign checks without signing, recording a transfer
+// or writing to the transparency log.
+// Anyone may ask. Only the sender gets detailed refusal reasons.
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) { s.cosign(w, r, true) }
+
+// checkCaller identifies a /v1/check caller. A live co-sign passes nil.
+type checkCaller struct {
+	source string // the address the request is counted against (limits.go)
+	holder bool   // the request carried the sender's valid sender_sig
+}
+
+// Public messages depend only on the rule code. New rules and uncoded
+// refusals must never expose the underlying reason by default.
+func publicRefusal(code string) string {
+	const hint = " (the sender's own check, with sender_sig, states the figures)"
+	switch code {
+	case "velocity":
+		return "velocity limit: refused by the asset's velocity rule" + hint
+	case "pledged":
+		return "pledged: refused by a pledge on the sender's holding" + hint
+	case "vesting":
+		return "vesting: refused by a vest on the sender's holding" + hint
+	case "":
+		return "transfer refused by policy"
+	default:
+		return fmt.Sprintf("transfer refused by policy (%s)", code)
+	}
+}
+
+// Audit every refused check in the server log only.
+func (s *Server) answerRefusal(w http.ResponseWriter, chk *checkCaller, action string, sender *store.User, asset *store.Asset, txid string, pr *PolicyRefusal) {
+	if chk != nil {
+		log.Printf("check refused: action=%q code=%q sender=%q asset=%q txid=%q source=%q holder=%t reason=%q",
+			action, pr.Code, sender.AID, asset.ID, txid, chk.source, chk.holder, pr.Reason)
+		if !chk.holder {
+			httpErr(w, 403, "%s", publicRefusal(pr.Code))
+			return
+		}
+	}
+	httpErr(w, 403, "%v", pr)
+}
 
 func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	logRefusal := func(action string, st *store.Store, d map[string]any) {
@@ -1480,6 +1518,23 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 			}
 		}
 	}
+	// A check may omit sender_sig. Verify any supplied signature before
+	// disclosing the detailed reason for a refusal.
+	var chk *checkCaller
+	if dry {
+		chk = &checkCaller{source: s.source(r)}
+		if req.SenderSig != "" {
+			if err := checkSenderSig(tx, sender, req.SenderSig); err != nil {
+				if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
+					s.answerRefusal(w, chk, "cosign", sender, asset, tx.TxID(), pr)
+					return
+				}
+				httpErr(w, 400, "%v", err)
+				return
+			}
+			chk.holder = true
+		}
+	}
 	if len(req.HTLCInputs) == 0 && len(req.OrderInputs) == 0 && len(req.Inputs) == 0 {
 		httpErr(w, 400, "a co-sign needs at least one claimed input")
 		return
@@ -1518,7 +1573,7 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	spent, err := s.spentOutputs(tx)
 	if err != nil {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
-			httpErr(w, 403, "%v", pr)
+			s.answerRefusal(w, chk, "cosign", sender, asset, tx.TxID(), pr)
 			return
 		}
 		httpErr(w, 502, "%v", err)
@@ -1530,7 +1585,8 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	senderSpk := hex.EncodeToString(senderTree.ScriptPubKey())
 	for _, idx := range req.Inputs {
 		if hex.EncodeToString(spent[idx].ScriptPubKey) != senderSpk {
-			httpErr(w, 403, "input %d is not the sender's enclave output", idx)
+			pr := &PolicyRefusal{Code: "enclave_input", Reason: fmt.Sprintf("input %d is not the sender's enclave output", idx)}
+			s.answerRefusal(w, chk, "cosign", sender, asset, tx.TxID(), pr)
 			return
 		}
 		// A claimed input must spend an EXPLICIT prevout: a blinded enclave coin
@@ -1563,16 +1619,17 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 		}
 		if enclaveSpks[hex.EncodeToString(spent[idx].ScriptPubKey)] {
 			logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": "unclaimed enclave input"})
-			httpErr(w, 403, "input %d is an unclaimed enclave output of this asset", idx)
+			pr := &PolicyRefusal{Code: "enclave_input", Reason: fmt.Sprintf("input %d is an unclaimed enclave output of this asset", idx)}
+			s.answerRefusal(w, chk, "cosign", sender, asset, tx.TxID(), pr)
 			return
 		}
 	}
 	if len(req.HTLCInputs) > 0 {
-		s.handleHTLCClaim(w, tx, spent, asset, sender, req.HTLCInputs, dry)
+		s.handleHTLCClaim(w, tx, spent, asset, sender, req.HTLCInputs, chk)
 		return
 	}
 	if len(req.OrderInputs) > 0 {
-		s.handleOrderFill(w, tx, spent, asset, sender, req.OrderInputs, dry, req.Broadcast, req.ExpiresAt, req.ExpirySig)
+		s.handleOrderFill(w, tx, spent, asset, sender, req.OrderInputs, chk, req.Broadcast, req.ExpiresAt, req.ExpirySig)
 		return
 	}
 	assetCommit := hex.EncodeToString(explicitAssetCommit(asset.ID))
@@ -1635,7 +1692,7 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 		if err != nil {
 			if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 				logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
-				httpErr(w, 403, "%v", pr)
+				s.answerRefusal(w, chk, "cosign", sender, asset, tx.TxID(), pr)
 				return
 			}
 			httpErr(w, 502, "%v", err)
@@ -1655,7 +1712,7 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 		if err != nil {
 			if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 				logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
-				httpErr(w, 403, "%v", pr)
+				s.answerRefusal(w, chk, "cosign", sender, asset, tx.TxID(), pr)
 				return
 			}
 			httpErr(w, 502, "%v", err)
@@ -1674,7 +1731,7 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	refused := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 			logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
-			httpErr(w, 403, "%v", pr)
+			s.answerRefusal(w, chk, "cosign", sender, asset, cosignTxid, pr)
 			return
 		}
 		httpErr(w, 502, "%v", err)

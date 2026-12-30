@@ -45,7 +45,7 @@ Base URL of the public testnet instance: `https://sequentiatestnet.com/openamp` 
 | `POST /v1/transfers` | Build a hosted transfer (fee conversion or sponsorship) |
 | `POST /v1/transfers/{id}/complete` | Submit the holder's signatures, co-sign and broadcast |
 | `POST /v1/cosign` | Co-sign a self-built transaction (fee self-paid): a transfer, a trade, a swap HTLC's lock or claim, or a gated order's placement or fill |
-| `POST /v1/check` | The same request as `/v1/cosign`, judged by every check, with nothing signed, recorded or logged: `{"ok": true, "atoms"}` or the refusal |
+| `POST /v1/check` | The same request as `/v1/cosign`, judged by every check, with nothing signed, recorded or written to the transparency log: `{"ok": true, "atoms"}` or the refusal (only a valid `sender_sig` reveals the detailed reason) |
 | `GET /v1/assets` | All assets with their contracts |
 | `GET /v1/assets/{id}` | One asset |
 | `GET /v1/supply?asset=<id>` | Chain-derived circulating supply, the asset's supply cap and, for a network-enforced asset, its verifier-asset token's covenant: `{"asset", "circulating_atoms", "height", "supply_cap", "verifier_token"}` |
@@ -132,7 +132,7 @@ Witness stack for an enclave input, bottom to top: `<policy sig> <user sig> <lea
 
 **Trades: check first, then let this server broadcast.** A trade of a restricted asset against another asset in one transaction (delivery against payment) goes through this endpoint in two steps.
 
-- **`POST /v1/check` first.** The same body, every check, and nothing signed, recorded or logged. A refusal costs nobody a signature.
+- **`POST /v1/check` first.** The same body, every check, and nothing signed, recorded or written to the transparency log. A refusal costs nobody a signature. Anyone may check. A 403 response gives only a coarse refusal and the rule code when available. Include the sender's valid `sender_sig` (the signature a plain co-sign needs) for the detailed reason. The server logs every 403 with the caller's address.
 - **`/v1/cosign` with `"broadcast": true` once every party has signed.** This server then completes the sender's enclave inputs and broadcasts the transaction itself, so its signature never exists apart from a broadcast. The request adds three things:
   - `user_sigs`: the sender's signature for each claimed input, keyed by index. This server checks each one against the sighash it computes.
   - `expires_at`: a Unix time.
