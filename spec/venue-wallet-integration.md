@@ -2,7 +2,7 @@
 
 **Audience:** (1) the agent implementing restricted-asset markets on SeqDEX (repos `seqdex`: seqobd, seqob-maker, seqob-settler), and (2) anyone making SWK (the Sequentia Wallet Kit, repo `SWK`, branch `sequentia`) and wallets built on it (the Sequentia web wallet, repo `sequentia-web-wallet`; Ambra, repo `ambra`) work with OpenAMP restricted assets. This document is self-contained: it requires no other document, and every claim about openampd behavior carries a code reference into `~/openamp/openampd`. It originated as Section 9 of the SeqPal overhaul plan (`SeqPal/OVERHAUL.md`) and supersedes it; the plan now points here.
 
-Status of referenced platform work: the openampd and seqpald dependencies this document once marked as future (**M5**, **M6**, **M8**) are now deployed and live on the Sequentia testnet. The OA-7 cosign containment fix and the mixed-asset atomic-payment (OA-4) path landed in M6; the eligibility and listings endpoints landed in M8; the confidential (OA-8), redeem-burn (OA-5), reissue (OA-6), set-hash category log (OA-LM), and the M9 external issuer key plus two-phase clawback are all live. What remains outstanding is the WALLET-side and VENUE-side build itself: the SWK kit items (1.2), the web-wallet work items (1.9), and the SeqDEX settler. Those tags now identify which platform behavior a given surface depends on; every platform dependency named here is deployable against `https://sequentiatestnet.com/openamp` and `https://sequentiatestnet.com/seqpal/api` today.
+Status of referenced platform work: the openampd and seqpald dependencies this document once marked as future (**M5**, **M6**, **M8**) are now deployed and live on the Sequentia testnet. The OA-7 cosign containment fix and the mixed-asset atomic-payment (OA-4) path landed in M6; the eligibility and listings endpoints landed in M8; the confidential (OA-8), redeem-burn (OA-5), reissue (OA-6), set-hash category log (OA-LM), and the M9 external issuer key plus two-phase clawback are all live. SWK-1 (`openampXonlyPubkey`, `openampSignSighash`, `openampSignTagged`) and WW-1 (`m/5/0` AID verification and read-only `m/3/0` display) have landed; what remains outstanding is the remaining WALLET-side and VENUE-side build items (1.2, 1.9, and the SeqDEX settler). Those tags now identify which platform behavior a given surface depends on; every platform dependency named here is deployable against `https://sequentiatestnet.com/openamp` and `https://sequentiatestnet.com/seqpal/api` today.
 
 ---
 
@@ -82,7 +82,7 @@ In `oampInit`, the web wallet calls `signer.openampXonlyPubkey()` to derive the 
 
 | # | Component | Item | Size |
 |---|---|---|---|
-| SWK-1 | lwk_wasm (+ lwk_signer) | `Signer.openampXonlyPubkey()` and `Signer.openampSignSighash(digest_hex)` at m/5/0, following the `htlcKeypair` pattern (`lwk_wasm/src/seqdex_htlc.rs:67-99`) but WITHOUT exporting the secret to JS: signing happens inside Rust, deterministic (no aux rand; the existing wasm `Keypair.signSchnorr` at `lwk_wasm/src/keypair.rs:88-99` uses randomized aux via secp256k1 `sign_schnorr` and is NOT suitable as-is). Add `openampSignTagged(tag, message_hex)` implementing 0.4(2). | S |
+| SWK-1 | lwk_wasm (+ lwk_signer) | **LANDED** (`lwk_wasm/src/signer.rs:458,475,522`). `Signer.openampXonlyPubkey()` and `Signer.openampSignSighash(digest_hex)` at m/5/0, following the `htlcKeypair` pattern (`lwk_wasm/src/seqdex_htlc.rs:67-99`) but WITHOUT exporting the secret to JS: signing happens inside Rust, deterministic (no aux rand; the existing wasm `Keypair.signSchnorr` at `lwk_wasm/src/keypair.rs:88-99` uses randomized aux via secp256k1 `sign_schnorr` and is NOT suitable as-is). Also exposes `openampSignTagged(tag, message_hex)` implementing 0.4(2). | S |
 | SWK-2 | lwk_wollet | New `openamp.rs` module behind a new `openamp` feature (do NOT retrofit `amp2.rs`: AMP2 is descriptor-registered P2WSH multisig with PSET-level cosign, `amp2.rs:150-207`, architecturally unrelated; reuse only its async+blocking HTTP-client pattern). Typed client for the 0.3 endpoints, AID type with the store.AID derivation, enclave-address struct (script, leaf, control), hosted-transfer state machine (create -> sighashes -> sign -> complete). | L |
 | SWK-3 | lwk_wasm | `#[wasm_bindgen] Openamp` wrapper over SWK-2, mirroring the existing `Amp2` wrapper shape (`lwk_wasm/src/amp2.rs:60-102`): registerUser, enclaveAddress, balance, assetInfo, createTransfer, completeTransfer, cosign, log. | M |
 | SWK-4 | lwk_wollet | Contract JSON fidelity: the typed `Contract` struct DROPS the contract's `openamp` block and `contract_hash()` recomputes from the lossy struct, so registry verification (`RegistryAssetData::new` -> `asset_ids`) currently REJECTS every OpenAMP asset and the restriction legend is unreachable (`contract.rs:48-72,113-116`; `registry.rs:558-581`). Carry the raw `serde_json::Value` alongside the typed struct, hash the original bytes, expose an `openamp()` accessor, thread it into registry data. | M |
@@ -93,7 +93,7 @@ In `oampInit`, the web wallet calls `signer.openampXonlyPubkey()` to derive the 
 
 ### 1.3 Registration and identity lifecycle
 
-On wallet open (before first sync), lazily and fault-tolerantly: derive m/5/0, compute the AID locally, `POST /v1/users`, ASSERT server AID == local AID (the current web wallet trusts `j.aid` blindly, `index.html:928`; conformance requires the assertion), then load `GET /v1/assets`. Registration failure must never block the rest of the wallet.
+On wallet open (before first sync), lazily and fault-tolerantly: derive m/5/0, compute the AID locally, `POST /v1/users`, ASSERT server AID == local AID (the web wallet does this in `oampInit`, `index.html:2421-2425`), then load `GET /v1/assets`. Registration failure must never block the rest of the wallet.
 
 ### 1.4 Receive
 
@@ -135,7 +135,7 @@ Transport: paste-in/copy-out always works; deep link `#oamp-sign?payload=<base64
 
 | # | Item | Size |
 |---|---|---|
-| WW-1 | Verify the server's AID against the locally derived `m/5/0` AID (1.3). Show any `m/3/0` balance separately as read-only. Registering the new AID moves neither holdings nor categories. If the asset requires categories, the platform must grant them to the new AID before migration. Holder caps, vesting and velocity limits still apply. | M |
+| WW-1 | **LANDED** (`index.html:2421-2425,2487-2496,2520`). Verifies the server's AID against the locally derived `m/5/0` AID (1.3) and shows any `m/3/0` balance separately as read-only. Registering the new AID moves neither holdings nor categories. If the asset requires categories, the platform must grant them to the new AID before moving holdings. Holder caps, vesting and velocity limits still apply. | M |
 | WW-2 | The sign card (1.8), including the deep-link route in `init()` (the wallet currently parses no hash/query at startup) and POST-back with origin consent. | M |
 | WW-3 | Send handoff deep link `#oamp-send?asset=<id>&to=<aid>&atoms=<n>`: opens the Send tab prefilled; the existing restricted-send review path takes over. (This is the SeqPal "Transfer button hands off to the wallet" hook.) | S |
 | WW-4 | Price restricted rows and include them in the headline reference-currency total (1.5(a)). | S |
@@ -216,7 +216,7 @@ The policy server enforces eligibility; the following are platform-layer records
 
 ### 2.8 Which scripts can hold a restricted asset?
 
-A plain HTLC or plain covenant order cannot hold a restricted asset because it allows a transfer without the policy server's signature. `openampd` admits only the two concrete trade scripts verified against declared terms (`admitHTLCOutputs` and `admitOrderOutputs`) and treats their balances like enclave holdings:
+A plain HTLC or plain covenant order cannot hold a restricted asset because it allows a transfer without the policy server's signature. `openampd` admits only the two concrete trade scripts verified against declared terms (`admitHTLCOutputs` and `admitOrderOutputs`) and counts those balances like enclave holdings for rules, holders, and supply (`GET /v1/users/{aid}/balance` scans enclave outputs only):
 
 - **Swap HTLC (2.4b):** requires the policy key on every claim and any optional clawback.
 - **Gated order ([README](../README.md#gated-orders-a-resting-offer-to-sell-a-restricted-asset)):** checks the policy key before executing the fill covenant (`GatedFillLeaf` in `openampd/internal/elements/gated.go`) and on any optional clawback.
@@ -257,5 +257,6 @@ The platform-side dependencies (openampd, seqpald) are all DEPLOYED and live on 
 | Mixed-asset atomic-payment proof | openampd `oa4_test.go` + seqpald `m6_test.go` | DEPLOYED (2.5) | venue settlement confidence (2.5) |
 | Sign card + enclave-spend signing surface | sequentia-web-wallet (M5; WW-2) + SWK-6 | wallet-side, OUTSTANDING | venue seller channel (a); platform wallet-link |
 | Eligibility + listings endpoints | seqpald (M8) | DEPLOYED (`/seqpal/api/eligibility`, `/seqpal/api/listings`) | venue preflight + listing gate (2.2) |
-| SWK-1..4 | SWK | wallet-side, OUTSTANDING | wallet conformance (Part 1); SWK-4 also unblocks registry verification of OpenAMP assets |
+| SWK-1 | SWK | LANDED (`lwk_wasm/src/signer.rs:458,475,522`) | wallet conformance (Part 1) |
+| SWK-2..4 | SWK | see 1.2 | wallet conformance (Part 1); SWK-4 also unblocks registry verification of OpenAMP assets |
 | OpenAMP identity (WW-1) | Web wallet | `m/5/0` in use, `m/3/0` read-only for legacy balances | Sign card requires `m/5/0` |
