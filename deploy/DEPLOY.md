@@ -173,6 +173,11 @@ final frame or one with a bad payload checksum at EOF. A damaged length
 checksum, a sequence gap or corruption before the final frame stops startup.
 Preserve the files for inspection if this happens.
 
+**Before downgrading**, ensure the current daemon has checkpointed all
+writes, stop it cleanly, and verify that `state.json.wal` is empty.
+An older binary that ignores `_wal` and `state.json.wal` can overwrite
+`state.json` and lose up to 1,024 updates stored only in the WAL.
+
 ## Note on keys (testnet demo vs production)
 
 `-demoissuer` holds the issuer and policy keys server-side so the box can issue

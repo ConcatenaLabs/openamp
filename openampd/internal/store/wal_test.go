@@ -163,33 +163,98 @@ func TestWALAppendFailure(t *testing.T) {
 	}
 }
 
+func checkDiscarded(t *testing.T, path string, want []byte) {
+	t.Helper()
+	files, err := filepath.Glob(path + ".discarded-*")
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one sidecar for %s, got %v, error %v", path, files, err)
+	}
+	info, err := os.Stat(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("%s permissions %o, want 0600", files[0], info.Mode().Perm())
+	}
+	if got := readFile(t, files[0]); len(got) == 0 || !bytes.Equal(got, want) {
+		t.Fatalf("%s contains %q, want %q", files[0], got, want)
+	}
+}
+
 func TestTornWALTail(t *testing.T) {
-	for _, damage := range []string{"short header", "short data", "checksum"} {
+	for _, damage := range []string{"short header", "short data", "checksum", "checksum after valid line"} {
 		t.Run(damage, func(t *testing.T) {
 			s := seedApprovals(t, 1)
+			var prefix []byte
+			if damage == "checksum after valid line" {
+				if _, err := s.AppendLog("kept", nil); err != nil {
+					t.Fatal(err)
+				}
+				prefix = readFile(t, s.log)
+			}
+			seq := s.state.LogSeq
 			prev := readFile(t, s.walPath())
 			if _, err := s.AppendLog("lost", nil); err != nil {
 				t.Fatal(err)
 			}
+			lost := readFile(t, s.log)[len(prefix):]
 			b := readFile(t, s.walPath())
 			switch damage {
 			case "short header":
 				b = b[:len(prev)+3]
 			case "short data":
 				b = b[:len(b)-1]
-			case "checksum":
+			case "checksum", "checksum after valid line":
 				b[len(b)-1] ^= 1
 			}
 			writeFile(t, s.walPath(), b)
 			s = mustOpen(t, s.Dir())
-			if !bytes.Equal(prev, readFile(t, s.walPath())) || s.state.LogSeq != 0 || len(readFile(t, s.log)) != 0 || len(s.state.Transfers) != 1 {
+			checkDiscarded(t, s.walPath(), b[len(prev):])
+			checkDiscarded(t, s.log, lost)
+			if !bytes.Equal(prev, readFile(t, s.walPath())) || s.state.LogSeq != seq || !bytes.Equal(prefix, readFile(t, s.log)) || len(s.state.Transfers) != 1 {
 				t.Fatal("did not recover exactly the valid prefix")
 			}
 			if _, err := s.AppendLog("next", nil); err != nil {
 				t.Fatal(err)
 			}
-			if mustOpen(t, s.Dir()).state.LogSeq != 1 {
+			if mustOpen(t, s.Dir()).state.LogSeq != seq+1 {
 				t.Fatal("append after recovery lost")
+			}
+		})
+	}
+}
+
+func TestWALReplayRejectsInvalidSequence(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		sequences   []uint64
+		missingBase bool
+		wantErr     string
+	}{
+		{"sequence gap", []uint64{6, 8}, false, "WAL sequence gap"},
+		{"does not follow snapshot", []uint64{7}, false, "WAL does not follow snapshot"},
+		{"missing snapshot", []uint64{1}, true, "WAL without its base snapshot"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if !tc.missingBase {
+				writeFile(t, filepath.Join(dir, "state.json"), []byte(`{"_wal":{"sequence":5}}`))
+			}
+			var wal []byte
+			for _, seq := range tc.sequences {
+				b, err := frame(transaction{Sequence: seq})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wal = append(wal, b...)
+			}
+			path := filepath.Join(dir, "state.json.wal")
+			writeFile(t, path, wal)
+			if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Open returned %v, want %q", err, tc.wantErr)
+			}
+			if !bytes.Equal(readFile(t, path), wal) {
+				t.Fatal("failed replay modified WAL")
 			}
 		})
 	}

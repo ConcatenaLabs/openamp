@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -110,6 +111,11 @@ func (s *Store) replay(lines *bytes.Buffer) error {
 		s.walEntries++
 		buf = buf[end:]
 	}
+	if len(buf) != 0 {
+		if err := preserveTail(path, s.walBytes, int64(len(buf)), s.pos.Sequence, bytes.NewReader(buf)); err != nil {
+			return err
+		}
+	}
 	// A stale prefix must not introduce a sequence gap on the next append.
 	if prev != 0 && prev < s.pos.Sequence {
 		if err := syncDir(s.Dir()); err != nil {
@@ -152,24 +158,32 @@ func (s *Store) recover(snap snapshot) error {
 		return fmt.Errorf("transparency log shorter than checkpoint length %d", base)
 	}
 	s.pos.LogBytes += int64(lines.Len())
-	if size == s.pos.LogBytes {
-		if lines.Len() == 0 {
-			return nil
-		}
+	if size > base {
 		f, err := os.Open(s.log)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		tail := make([]byte, lines.Len())
-		if _, err := f.ReadAt(tail, base); err != nil {
-			return err
+		if lines.Len() > 0 && size >= s.pos.LogBytes {
+			tail := make([]byte, lines.Len())
+			if _, err := f.ReadAt(tail, base); err != nil {
+				return err
+			}
+			if bytes.Equal(tail, lines.Bytes()) {
+				// Keep the committed lines and preserve only the excess.
+				base = s.pos.LogBytes
+				lines.Reset()
+			}
 		}
-		if bytes.Equal(tail, lines.Bytes()) {
+		if size == base {
 			return nil
 		}
-	}
-	if size > base {
+		if _, err := f.Seek(base, io.SeekStart); err != nil {
+			return err
+		}
+		if err := preserveTail(s.log, base, size-base, s.pos.Sequence, f); err != nil {
+			return err
+		}
 		if err := truncateSynced(s.log, base); err != nil {
 			return err
 		}
@@ -177,6 +191,27 @@ func (s *Store) recover(snap snapshot) error {
 	if lines.Len() > 0 {
 		return appendFile(s.log, base, lines.Bytes(), true)
 	}
+	return nil
+}
+
+// Make the discarded bytes and their directory entry durable before truncation.
+func preserveTail(path string, offset, length int64, sequence uint64, tail io.Reader) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".discarded-*")
+	if err != nil {
+		return err
+	}
+	if _, err = io.CopyN(f, tail, length); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	log.Printf("store: WARNING: discarding tail of %s at offset %d (%d bytes, last committed sequence %d), saved to %s",
+		path, offset, length, sequence, f.Name())
 	return nil
 }
 
