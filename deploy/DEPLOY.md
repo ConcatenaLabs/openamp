@@ -157,8 +157,26 @@ systemctl restart openampd
 A changed `opendamp/vectors/addresses.json` takes effect at that restart; it
 pins the programs used for new issuance only, since every issued asset carries
 its own program identities in its record.
-State (registry, keys, transparency log) persists in
-`/root/sequentia/openampd-data`.
+
+## 7. State and backups
+
+Stop the daemon before copying or restoring the data directory
+(`/root/sequentia/openampd-data`). Keep `state.json`, `state.json.wal`,
+`transparency.log` and the private key files together. Protect the backup
+with the same permissions as the original directory.
+
+Existing JSON stores open automatically. After the first write, `state.json`
+is a checkpoint. Newer changes live in `state.json.wal` until the next
+checkpoint at 1,024 entries or 4 MiB. Restoring just the JSON file can
+lose approved transfers. On startup the daemon discards an incomplete
+final frame or one with a bad payload checksum at EOF. A damaged length
+checksum, a sequence gap or corruption before the final frame stops startup.
+Preserve the files for inspection if this happens.
+
+**Before downgrading**, ensure the current daemon has checkpointed all
+writes, stop it cleanly, and verify that `state.json.wal` is empty.
+An older binary that ignores `_wal` and `state.json.wal` can overwrite
+`state.json` and lose up to 1,024 updates stored only in the WAL.
 
 ## Note on keys (testnet demo vs production)
 
@@ -169,5 +187,5 @@ a FROST threshold (or MPC/HSM) backend; the `PolicySigner` interface in
 `openampd/internal/server/signer.go` is the seam for that. The FROST 2-of-3
 backend ships (`-signer frost`, `OPENAMPD_SIGNER=frost`) and is what the
 public instance runs; its members share one host today, so it guards against
-a signing-path bug rather than host compromise — see "Trust model" in the
+a signing-path bug rather than host compromise. See "Trust model" in the
 top-level README.
