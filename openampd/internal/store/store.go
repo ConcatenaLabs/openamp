@@ -1,7 +1,6 @@
-// Package store is openampd's persistent state: a JSON document written
-// atomically, suitable for testnet scale (a SQL backend can replace it
-// behind the same interface later). Signing keys live in a separate
-// 0600 file so the state document is safe to inspect and back up.
+// Package store persists openampd state in a JSON snapshot and an
+// adjacent write-ahead log. Back up both together with the transparency
+// log while the daemon is stopped. Signing keys live in a separate file.
 package store
 
 import (
@@ -168,7 +167,7 @@ type SupplyCap struct {
 // block (opendamp's DESIGN.md section 5), so they are chain-provable. The CMRs are
 // NOT in the contract: they are the compiled-program identities the operator
 // supplied from `opendamp derive`, recorded here so the addresses this server
-// reports are reproducible. A holder verifies them the same way anyone does — by
+// reports are reproducible. A holder verifies them the same way anyone does by
 // recompiling the programs and comparing, or against a template registry.
 type DampBinding struct {
 	VerifierAsset     string `json:"verifier_asset"`      // display hex of V
@@ -421,11 +420,16 @@ type State struct {
 }
 
 type Store struct {
-	mu    sync.Mutex
-	path  string
-	keys  string
-	log   string
-	state *State
+	mu            sync.Mutex
+	path          string
+	keys          string
+	log           string
+	state         *State
+	committed     *State // independent baseline for diff and rollback
+	pos           position
+	walBytes      int64
+	walEntries    int
+	needsSnapshot bool
 }
 
 // Dir is the state directory.
@@ -445,12 +449,16 @@ func Open(dir string) (*Store, error) {
 			PendingTransfers: map[string]*PendingTransfer{},
 		},
 	}
+	snap := snapshot{State: s.state}
 	data, err := os.ReadFile(s.path)
 	if err == nil {
-		if err := json.Unmarshal(data, s.state); err != nil {
+		if err := json.Unmarshal(data, &snap); err != nil {
 			return nil, fmt.Errorf("state corrupt: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err := s.recover(snap); err != nil {
 		return nil, err
 	}
 	// A state document written before OA-4 has no pending_transfers field;
@@ -488,6 +496,7 @@ func Open(dir string) (*Store, error) {
 	if s.state.GatedOrders == nil {
 		s.state.GatedOrders = map[string]*GatedOrder{}
 	}
+	s.committed = cloneState(s.state)
 	s.state.indexPubkeys()
 	return s, nil
 }
@@ -1036,19 +1045,37 @@ func (s *Store) MarkClawback(id, txid string) error {
 	})
 }
 
-// Update runs fn under the lock and persists the state afterwards. An fn that
-// put an account in Users without AddUser gets the pubkey index rebuilt.
+// Update runs fn under the lock. A refused or unpersistable mutation
+// leaves both the visible state and the committed baseline unchanged.
 func (s *Store) Update(fn func(*State) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	rollback := true
+	defer func() {
+		if rollback {
+			s.state = cloneState(s.committed)
+			s.state.indexPubkeys()
+		}
+	}()
 	err := fn(s.state)
-	if len(s.state.Users) != s.state.indexedUsers {
-		s.state.indexPubkeys()
-	}
+	d := diff(s.committed, s.state)
 	if err != nil {
+		// The policy engine can request another pass without changing
+		// anything. Avoid cloning the entire transfer history on a retry.
+		if d == (delta{LogHead: s.committed.LogHead, LogSeq: s.committed.LogSeq}) {
+			rollback = false
+			s.state.indexPubkeys()
+		}
 		return err
 	}
-	return s.persistLocked()
+	if err := s.commit(d, nil); err != nil {
+		return err
+	}
+	rollback = false
+	if d.Users != nil || len(s.state.Users) != s.state.indexedUsers {
+		s.state.indexPubkeys()
+	}
+	return nil
 }
 
 // View runs fn under the lock without persisting.
@@ -1056,18 +1083,6 @@ func (s *Store) View(fn func(*State)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn(s.state)
-}
-
-func (s *Store) persistLocked() error {
-	data, err := json.MarshalIndent(s.state, "", " ")
-	if err != nil {
-		return err
-	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
 }
 
 // --- keys -------------------------------------------------------------------
@@ -1093,7 +1108,7 @@ func (s *Store) SaveKey(name, privHex string) error {
 	})
 }
 
-// DeleteKey removes a stored key. Idempotent — a missing key is not an error —
+// DeleteKey removes a stored key. A missing key is not an error,
 // so it is safe as the rollback step of a multi-key provisioning run that
 // failed partway (a quorum member discarding the share of an aborted DKG).
 func (s *Store) DeleteKey(name string) error {
@@ -1106,7 +1121,7 @@ func (s *Store) DeleteKey(name string) error {
 }
 
 // RenameKeyPrefix moves every stored key beginning with fromPrefix to the same
-// suffix under toPrefix, in ONE keys-file write — so binding a multi-key set
+// suffix under toPrefix, in ONE keys-file write, so binding a multi-key set
 // (a FROST share set) to its asset id is atomic and a crash cannot leave a
 // half-bound quorum. Errors when nothing matches.
 func (s *Store) RenameKeyPrefix(fromPrefix, toPrefix string) error {
@@ -1191,17 +1206,12 @@ func (s *Store) AppendLog(action string, data any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	f, err := os.OpenFile(s.log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
+	d := delta{LogSeq: entry.Seq, LogHead: entry.Hash}
+	if err := s.commit(d, append(line, '\n')); err != nil {
 		return "", err
 	}
-	defer f.Close()
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		return "", err
-	}
-	s.state.LogSeq = entry.Seq
-	s.state.LogHead = entry.Hash
-	return entry.Hash, s.persistLocked()
+	s.state.LogSeq, s.state.LogHead = entry.Seq, entry.Hash
+	return entry.Hash, nil
 }
 
 func (s *Store) LogPath() string { return s.log }
