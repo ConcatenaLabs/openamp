@@ -1,8 +1,11 @@
 # OpenAMP: issuer-governed assets for Sequentia (design)
 
 OpenAMP governs a regulated asset through a policy server, `openampd`, in this
-repository: every holding sits in a 2-of-2 enclave that the holder and the
-server's threshold (FROST) policy key must both sign to spend. Confidentiality is
+repository. A transfer from a 2-of-2 enclave requires the holder's signature
+and the server's threshold (FROST) policy signature. The policy key also gates
+claims on [swap HTLCs](README.md#swap-htlcs-a-restricted-asset-for-on-chain-btc)
+and fills of [gated orders](README.md#gated-orders-a-resting-offer-to-sell-a-restricted-asset).
+Only a timed refund returning the entire remaining amount to the original holder's enclave is keyless. Confidentiality is
 opt-in per transfer, exactly as for any other Sequentia asset. Trustless,
 consensus-enforced containment is a different tier with different trade-offs:
 it is [OpenDAMP](https://github.com/ConcatenaLabs/opendamp), elected per asset at
@@ -23,7 +26,7 @@ Grounding docs: [`02-open-fee-market.md`](https://github.com/ConcatenaLabs/Seque
 
 ## 0. One paragraph
 
-OpenAMP is an open-source, self-hostable equivalent of Blockstream's AMP2 for Sequentia: issuers manage regulated assets (securities, funds, bonds) whose every transfer requires co-signature from an issuer-controlled policy server, with KYC whitelisting, categories, velocity limits, vesting, freezing, distributions, clawback, and auditor reports. Restricted assets live only in 2-of-2 taproot outputs (holder key + policy key: the "enclave"); the policy key is a FROST threshold, so freeing the asset requires compromising a quorum of signers, not one machine. The asset ID cryptographically commits to the policy key through the issuance contract hash, so the asset-to-policy binding is verifiable by anyone with no consensus change and no node state. Confidentiality is opt-in per transfer with the same one-flag ease as for any Sequentia asset: the amounts and asset tags are blinded to outside observers, while the policy server holds the blinding keys and therefore always sees who owns what. A restricted asset never appears in a fee output (so it can never leak into a block producer's coinbase); fees ride in an ordinary asset, and a holder who owns only the restricted asset pays through atomic in-transaction fee conversion with the issuer or any registered broker.
+OpenAMP is an open-source, self-hostable equivalent of Blockstream's AMP2 for Sequentia: issuers manage regulated assets (securities, funds, bonds) whose transfers require co-signature from an issuer-controlled policy server (with only the keyless timed refund path returning the entire remaining amount to the original holder's enclave), with KYC whitelisting, categories, velocity limits, vesting, freezing, distributions, clawback, and auditor reports. Ordinary transfers pay 2-of-2 taproot enclaves (holder key + policy key). The policy key is a FROST threshold, so freeing the asset requires compromising a quorum of signers, not one machine. The asset ID cryptographically commits to the policy key through the issuance contract hash, so the asset-to-policy binding is verifiable by anyone with no consensus change and no node state. Confidentiality is opt-in per transfer with the same one-flag ease as for any Sequentia asset: the amounts and asset tags are blinded to outside observers, while the policy server holds the blinding keys and therefore always sees who owns what. A restricted asset never appears in a fee output (so it can never leak into a block producer's coinbase); fees ride in an ordinary asset, and a holder who owns only the restricted asset pays through atomic in-transaction fee conversion with the issuer or any registered broker.
 
 ---
 
@@ -107,7 +110,7 @@ An enclave can hold explicit and blinded coins side by side, and every read the 
 
 ## 5. The enclave: addresses and keys
 
-Every restricted-asset UTXO pays to a taproot output with **internal key = NUMS** (the BIP341 nothing-up-my-sleeve point, so no key-path spend) and a script tree of:
+A holder's enclave is a taproot output with **internal key = NUMS** (the BIP341 nothing-up-my-sleeve point, so no key-path spend) and a script tree of:
 
 - **L_user** (per holder): `<K_user> OP_CHECKSIGVERIFY <K_policy> OP_CHECKSIG`, the co-signed transfer leaf. `K_user` is derived from the holder's registered account key; `K_policy` is the asset-wide policy key from the contract.
 - **L_claw** (default ON, opt-out via `"clawback": false`): `<K_issuer> OP_CHECKSIGVERIFY <K_policy> OP_CHECKSIG`. Issuer plus policy, no user key: court-ordered seizure, lost-key recovery, estate execution. Its presence is committed in the contract hash, so holders accept it knowingly at purchase. Without it, lost keys mean provable-burn-then-reissue.
@@ -129,7 +132,7 @@ A Go daemon, deployed like our other services. Modules:
 - **Chain follower**: tracks the chain via `sequentiad` RPC, anchor-aware; all stateful accounting keys on (block hash, Bitcoin-anchor depth) and rolls back on reorgs, per anchoring supremacy. Velocity windows and snapshot heights are measured in anchor-confirmed blocks; co-sign decisions are idempotent.
 - **Registry of record**: registered users (AID, account key, KYC dossier reference, jurisdiction tags, categories), assets (contract JSON, policy rules), assignments, vesting schedules, freeze lists. For confidential assets it also holds the blinding keys.
 - **Policy engine**: a declarative per-asset policy document evaluated on every co-sign request: recipient registered and in an allowed category; sender not frozen; UTXOs not frozen; velocity limits; holder cap (exact from full address derivation); vesting; lock-in periods; jurisdiction rules; optional forwarding to an issuer authorization endpoint.
-- **Co-signing engine**: input is a PSET plus transfer metadata; it independently re-derives every claim from the PSET (never trusts metadata), unblinding confidential outputs with the server-held keys: all restricted inputs are enclave UTXOs of the claimed sender, all restricted outputs pay enclave scripts of registered recipients or permitted burns, no restricted fee output, fee asset not restricted. Then policy engine, then sign `K_policy` for each restricted input via the signer interface (software key for the demo, FROST quorum in production), return the PSET.
+- **Co-signing engine**: input is a PSET plus transfer metadata; it independently re-derives every claim from the PSET (never trusts metadata), unblinding confidential outputs with the server-held keys: restricted inputs must belong to the claimed sender. Restricted outputs may pay registered enclaves, fund admitted swap HTLCs or gated orders, or burn assets where permitted. The fee asset must be unrestricted. Then policy engine, then sign `K_policy` for each restricted input via the signer interface (software key for the demo, FROST quorum in production), return the PSET.
 - **Threshold signer (FROST)**: produces BIP340-compatible threshold Schnorr signatures under the group key `K_policy`. A signing request fans out to the quorum, which return signature shares that aggregate to a single 64-byte signature verifying under `K_policy` in the enclave's `OP_CHECKSIG`. Key generation is a one-time DKG per asset; the group public key becomes the asset's `policy_pubkey`. For the testnet demo `openampd` runs a single in-process key behind the same interface.
 - **Transparency log**: every decision (co-sign granted/refused, freeze, clawback, registration change) appends to a hash-chained log; the head is committed on-chain in an `OP_RETURN` periodically. Regulators and issuers can replay and verify the server never rewrote history.
 - **APIs** (REST, token/mTLS): issuer surface (users, categories, assets, assignments, distributions, freezes, clawback, reports) and wallet surface (register account, get enclave receive address for an AID, request co-sign, query policy and own limits).
