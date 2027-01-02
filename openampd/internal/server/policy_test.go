@@ -330,8 +330,17 @@ func TestHolderCapCountsRecipientsInFlight(t *testing.T) {
 
 	code, body := callCosign(t, f.s, f.pay(t, coins[0], 100, holder, 10, first), f.asset, holder.AID, []int{0})
 	wantCode(t, "the one place left", code, body, 200, "policy_sig")
+	audit := captureServerLog(t)
 	code, body = callCosign(t, f.s, f.pay(t, coins[1], 100, holder, 10, second), f.asset, holder.AID, []int{0})
-	wantCode(t, "a third holder", code, body, 403, "holder cap 2 would be exceeded")
+	if code != 403 || strings.TrimSpace(body) != `{"error":"transfer refused by policy"}` {
+		t.Fatalf("a third holder: %d %s", code, body)
+	}
+	if !strings.Contains(audit.String(), "holder cap 2 would be exceeded") {
+		t.Fatalf("wrong holder cap refusal: %s", audit)
+	}
+	if got := len(f.records(t)); got != 1 {
+		t.Fatalf("got %d transfers after refusal, want only the first", got)
+	}
 	// The same recipient again is no new holder.
 	code, body = callCosign(t, f.s, f.pay(t, coins[2], 100, holder, 10, first), f.asset, holder.AID, []int{0})
 	wantCode(t, "the same recipient again", code, body, 200, "policy_sig")
@@ -349,8 +358,17 @@ func TestCategoryHolderCapCountsRecipientsInFlight(t *testing.T) {
 
 	code, body := callCosign(t, f.s, f.pay(t, coins[0], 100, holder, 10, first), f.asset, holder.AID, []int{0})
 	wantCode(t, "the one place in the category", code, body, 200, "policy_sig")
+	audit := captureServerLog(t)
 	code, body = callCosign(t, f.s, f.pay(t, coins[1], 100, holder, 10, second), f.asset, holder.AID, []int{0})
-	wantCode(t, "a second holder in the category", code, body, 403, "holder cap for category j:DE:ret")
+	if code != 403 || strings.TrimSpace(body) != `{"error":"transfer refused by policy"}` {
+		t.Fatalf("a second holder in the category: %d %s", code, body)
+	}
+	if !strings.Contains(audit.String(), "holder cap for category j:DE:ret") {
+		t.Fatalf("wrong holder cap refusal: %s", audit)
+	}
+	if got := len(f.records(t)); got != 1 {
+		t.Fatalf("got %d transfers after refusal, want only the first", got)
+	}
 	code, body = callCosign(t, f.s, f.pay(t, coins[2], 100, holder, 10, elsewhere), f.asset, holder.AID, []int{0})
 	wantCode(t, "a holder of another category", code, body, 200, "policy_sig")
 }
@@ -660,8 +678,17 @@ func TestHolderCapExemptsIssuerOnConvertTransfer(t *testing.T) {
 
 	// Direct cosign paying a new investor plus the issuer still refuses carol.
 	coins := f.fund(t, alice, 100)
+	audit := captureServerLog(t)
 	code, body = callCosign(t, f.s, f.pay(t, coins[0], 100, alice, 10, carol, f.issuer), f.asset, alice.AID, []int{0})
-	wantCode(t, "third investor exceeds holder_cap=2", code, body, 403, "holder cap 2 would be exceeded")
+	if code != 403 || strings.TrimSpace(body) != `{"error":"transfer refused by policy"}` {
+		t.Fatalf("third investor exceeds holder_cap=2: %d %s", code, body)
+	}
+	if !strings.Contains(audit.String(), "holder cap 2 would be exceeded") {
+		t.Fatalf("wrong holder cap refusal: %s", audit)
+	}
+	if got := len(f.records(t)); got != 1 {
+		t.Fatalf("got %d transfers after refusal, want only the first", got)
+	}
 }
 
 // Per-category holder caps also exempt the issuer even when the issuer carries
@@ -696,6 +723,15 @@ func TestCategoryHolderCapExemptsIssuer(t *testing.T) {
 	mustEligible(t, f.s, map[string]string{"asset": f.asset.ID, "aid": f.issuer.AID})
 	mustRefuse(t, f.s, map[string]string{"asset": f.asset.ID, "aid": carol.AID}, "holder_cap")
 	coins := f.fund(t, alice, 100)
+	audit := captureServerLog(t)
 	code, body = callCosign(t, f.s, f.pay(t, coins[0], 100, alice, 10, carol, f.issuer), f.asset, alice.AID, []int{0})
-	wantCode(t, "third j:DE:ret investor exceeds category cap=2", code, body, 403, "holder cap for category j:DE:ret")
+	if code != 403 || strings.TrimSpace(body) != `{"error":"transfer refused by policy"}` {
+		t.Fatalf("third j:DE:ret investor exceeds category cap=2: %d %s", code, body)
+	}
+	if !strings.Contains(audit.String(), "holder cap for category j:DE:ret") {
+		t.Fatalf("wrong holder cap refusal: %s", audit)
+	}
+	if got := len(f.records(t)); got != 1 {
+		t.Fatalf("got %d transfers after refusal, want only the first", got)
+	}
 }

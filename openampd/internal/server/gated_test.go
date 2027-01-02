@@ -156,8 +156,12 @@ func TestGatedOrderFill(t *testing.T) {
 	}
 	noCat := regUser(t, f.st, nil)
 	noCatSpk, _ := hex.DecodeString(enclaveSpk(t, f.s, noCat, f.asset))
-	if code, body := call(fillTx(noCatSpk), f.seller, true, false); code != 403 || !strings.Contains(body, "category") {
+	audit := captureServerLog(t)
+	if code, body := call(fillTx(noCatSpk), f.seller, true, false); code != 403 || strings.TrimSpace(body) != `{"error":"transfer refused by policy"}` {
 		t.Fatalf("a buyer without the category: %d %s", code, body)
+	}
+	if !strings.Contains(audit.String(), `code="category"`) {
+		t.Fatalf("wrong refusal for a buyer without the category: %s", audit)
 	}
 	f.now = time.Unix(int64(expiry), 0)
 	if code, body := call(fillTx(buyerSpk), f.seller, true, false); code != 403 || !strings.Contains(body, "expired") {
