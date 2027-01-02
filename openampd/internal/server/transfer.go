@@ -1366,7 +1366,7 @@ func (s *Server) handleCosign(w http.ResponseWriter, r *http.Request) { s.cosign
 
 // handleCheck runs the co-sign checks without signing, recording a transfer
 // or writing to the transparency log.
-// Anyone may ask. Only the sender gets detailed refusal reasons.
+// Anyone may ask. Only the sender gets details of their own restrictions.
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) { s.cosign(w, r, true) }
 
 // checkCaller identifies a /v1/check caller. A live co-sign passes nil.
@@ -1375,9 +1375,22 @@ type checkCaller struct {
 	holder bool   // the request carried the sender's valid sender_sig
 }
 
+// A sender's signature does not authorize disclosure of recipient status.
+func isRecipientRefusal(code string) bool {
+	switch code {
+	case "frozen", "category", "category_denied", "holder_cap":
+		return true
+	default:
+		return false
+	}
+}
+
 // Public messages depend only on the rule code. New rules and uncoded
 // refusals must never expose the underlying reason by default.
 func publicRefusal(code string) string {
+	if code == "" || code == "sender_frozen" || isRecipientRefusal(code) {
+		return "transfer refused by policy"
+	}
 	const hint = " (the sender's own check, with sender_sig, states the figures)"
 	switch code {
 	case "velocity":
@@ -1386,8 +1399,6 @@ func publicRefusal(code string) string {
 		return "pledged: refused by a pledge on the sender's holding" + hint
 	case "vesting":
 		return "vesting: refused by a vest on the sender's holding" + hint
-	case "":
-		return "transfer refused by policy"
 	default:
 		return fmt.Sprintf("transfer refused by policy (%s)", code)
 	}
@@ -1398,7 +1409,7 @@ func (s *Server) answerRefusal(w http.ResponseWriter, chk *checkCaller, action s
 	if chk != nil {
 		log.Printf("check refused: action=%q code=%q sender=%q asset=%q txid=%q source=%q holder=%t reason=%q",
 			action, pr.Code, sender.AID, asset.ID, txid, chk.source, chk.holder, pr.Reason)
-		if !chk.holder {
+		if !chk.holder || isRecipientRefusal(pr.Code) {
 			httpErr(w, 403, "%s", publicRefusal(pr.Code))
 			return
 		}
@@ -1730,6 +1741,13 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	move := &movement{asset: asset, sender: sender, tx: tx, admitted: admitted, txid: cosignTxid, atomsOut: atomsOut}
 	refused := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
+			// Keep recipient details in the server log only. The public log
+			// and the sender receive the same refusal.
+			if !dry && isRecipientRefusal(pr.Code) {
+				log.Printf("cosign refused: code=%q sender=%q asset=%q txid=%q reason=%q",
+					pr.Code, sender.AID, asset.ID, cosignTxid, pr.Reason)
+				pr = &PolicyRefusal{Reason: publicRefusal(pr.Code)}
+			}
 			logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
 			s.answerRefusal(w, chk, "cosign", sender, asset, cosignTxid, pr)
 			return
