@@ -230,7 +230,7 @@ class GatedOrderE2E(base.SwapHTLCE2E):
         assert st == 400 and "single recipient" in body["error"], body
         tx2, _ = fill_tx(enclave["other"], 100)
         st, body = ask(tx2, taker_key=keys["other"])
-        assert st == 403 and "category" in body["error"], body
+        assert st == 403 and body == {"error": "transfer refused by policy"}, body
         self.rec("server_refusals", {"without_broadcast": "400", "to_an_account_without_the_category": body})
         # A fill that also spends the seller's HTLC is refused before any signature.
         both = CTransaction()
