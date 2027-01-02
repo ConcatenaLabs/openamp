@@ -2,13 +2,18 @@ package server
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ConcatenaLabs/openamp/openampd/internal/damp"
+	"github.com/ConcatenaLabs/openamp/openampd/internal/elements"
 	"github.com/ConcatenaLabs/openamp/openampd/internal/store"
 )
 
@@ -24,14 +29,51 @@ func putAsset(t *testing.T, st *store.Store, a *store.Asset) {
 	}
 }
 
+var testChallengeSeq atomic.Uint64
+
+func signTestChallenge(t *testing.T, s *Server, req *http.Request, xHex string, includePubHeader bool) {
+	t.Helper()
+	low := strings.ToLower(xHex)
+	testKeysMu.Lock()
+	priv := testKeys[low]
+	testKeysMu.Unlock()
+	if priv == nil {
+		t.Fatalf("no test private key remembered for %s", low)
+	}
+	target := req.URL.Path
+	if req.URL.RawQuery != "" {
+		target += "?" + req.URL.RawQuery
+	}
+	nonce := fmt.Sprintf("nonce%016x", testChallengeSeq.Add(1))
+	chal := FormatChallenge(req.Method, target, s.wallClock().Unix(), nonce)
+	sig, err := elements.SignSchnorr(priv, ChallengeDigest(chal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(HeaderChallenge, chal)
+	req.Header.Set(HeaderSignature, hex.EncodeToString(sig))
+	if includePubHeader {
+		req.Header.Set(HeaderPubkey, low)
+	}
+}
+
 func getEligibility(t *testing.T, s *Server, params map[string]string) (int, eligibility, string) {
+	t.Helper()
+	return getEligibilitySigned(t, s, params, "", false)
+}
+
+func getEligibilitySigned(t *testing.T, s *Server, params map[string]string, signerPub string, includePubHeader bool) (int, eligibility, string) {
 	t.Helper()
 	q := url.Values{}
 	for k, v := range params {
 		q.Set(k, v)
 	}
+	req := httptest.NewRequest("GET", "/v1/eligibility?"+q.Encode(), nil)
+	if signerPub != "" {
+		signTestChallenge(t, s, req, signerPub, includePubHeader)
+	}
 	rec := httptest.NewRecorder()
-	s.handleEligibility(rec, httptest.NewRequest("GET", "/v1/eligibility?"+q.Encode(), nil))
+	s.handleEligibility(rec, req)
 	var out eligibility
 	if rec.Code == 200 {
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
@@ -39,6 +81,32 @@ func getEligibility(t *testing.T, s *Server, params map[string]string) (int, eli
 		}
 	}
 	return rec.Code, out, rec.Body.String()
+}
+
+func testPubForParty(s *Server, aidOrKey string) (pub string, registered bool) {
+	if aidOrKey == "" {
+		return "", false
+	}
+	s.st.View(func(st *store.State) {
+		if u, ok := st.Users[aidOrKey]; ok && len(u.Pubkeys) > 0 {
+			pub = u.Pubkeys[0]
+			registered = true
+		}
+	})
+	if pub != "" {
+		return pub, true
+	}
+	if len(aidOrKey) == 64 {
+		return strings.ToLower(aidOrKey), false
+	}
+	testKeysMu.Lock()
+	defer testKeysMu.Unlock()
+	for xh := range testKeys {
+		if store.AID([]string{xh}) == aidOrKey {
+			return xh, false
+		}
+	}
+	return "", false
 }
 
 func mustEligible(t *testing.T, s *Server, params map[string]string) {
@@ -54,7 +122,18 @@ func mustEligible(t *testing.T, s *Server, params map[string]string) {
 
 func mustRefuse(t *testing.T, s *Server, params map[string]string, wantCode string) eligibility {
 	t.Helper()
-	code, out, body := getEligibility(t, s, params)
+	party := params["aid"]
+	if party == "" {
+		party = params["key"]
+	}
+	if params["from"] != "" && (wantCode == "sender_frozen" || wantCode == "velocity" || wantCode == "vesting" || wantCode == "pledged" || wantCode == "sender_not_whitelisted" || wantCode == "sender_locked") {
+		party = params["from"]
+	}
+	pub, reg := testPubForParty(s, party)
+	if pub == "" {
+		t.Fatalf("no signing key for party %q in %v", party, params)
+	}
+	code, out, body := getEligibilitySigned(t, s, params, pub, !reg)
 	if code != 200 {
 		t.Fatalf("a refusal is an answer (200), got %d %s", code, body)
 	}
@@ -90,7 +169,8 @@ func TestEligibility_Cosign(t *testing.T) {
 		t.Fatalf("want the contract's domain as onboarding, got %+v", out.Onboarding)
 	}
 	mustRefuse(t, s, map[string]string{"asset": asset.ID, "aid": frozen.AID}, "frozen")
-	unknown := strings.Repeat("ab", 20)
+	unknownKey := oa3Xonly(t)
+	unknown := store.AID([]string{unknownKey})
 	mustRefuse(t, s, map[string]string{"asset": asset.ID, "aid": unknown}, "unregistered")
 
 	// A lock-in binds every secondary sale, whoever sells.

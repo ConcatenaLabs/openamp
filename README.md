@@ -39,25 +39,33 @@ Base URL of the public testnet instance: `https://sequentiatestnet.com/openamp` 
 | Method and path | Purpose |
 |---|---|
 | `POST /v1/users` | Register a pubkey, or a signed set of them; returns the account ID (AID) |
-| `GET /v1/users/{aid}` | Registration status |
+| `GET /v1/users/{aid}` | Registration status (`{aid, pubkeys}` publicly; `categories` and `frozen` require `openamp-challenge-v1`) |
 | `GET /v1/users/{aid}/address?asset=<id>` | Enclave address and spend data for an asset (`&confidential=1` for the blinded form) |
 | `GET /v1/users/{aid}/balance?asset=<id>` | Confirmed enclave balance |
 | `POST /v1/transfers` | Build a hosted transfer (fee conversion or sponsorship) |
 | `POST /v1/transfers/{id}/complete` | Submit the holder's signatures, co-sign and broadcast |
 | `POST /v1/cosign` | Co-sign a self-built transaction (fee self-paid): a transfer, a trade, a swap HTLC's lock or claim, or a gated order's placement or fill |
-| `POST /v1/check` | The same request as `/v1/cosign`, judged by every check, with nothing signed, recorded or written to the transparency log: `{"ok": true, "atoms"}` or the refusal (only a valid `sender_sig` reveals the detailed reason) |
+| `POST /v1/check` | The same request as `/v1/cosign`, judged by every check, with nothing signed, recorded or written to the transparency log: `{"ok": true, "atoms"}` or the refusal (a valid `sender_sig` reveals detailed sender-side reasons; recipient-side refusals are always generic) |
 | `GET /v1/assets` | All assets with their contracts |
 | `GET /v1/assets/{id}` | One asset |
 | `GET /v1/supply?asset=<id>` | Chain-derived circulating supply, the asset's supply cap and, for a network-enforced asset, its verifier-asset token's covenant: `{"asset", "circulating_atoms", "height", "supply_cap", "verifier_token"}` |
 | `GET /v1/snapshots?asset=<id>[&seq=<n>]` | Published policy snapshots (network-enforced assets; latest, or one by `seq`) |
 | `GET /v1/log` | The transparency log (JSON lines) |
-| `GET /v1/eligibility?asset=<id>&aid=<aid>` | May this party receive the asset now, and if not, why and where to ask the issuer (also `key=`, `atoms=`, `from=`) |
+| `GET /v1/eligibility?asset=<id>&aid=<aid>` | May this party receive the asset now (`eligible` yes/no publicly; refusal `code`, `reason` and `onboarding` require `openamp-challenge-v1`; also `key=`, `atoms=`, `from=`) |
 
 **`POST /v1/users`**, body `{"pubkeys": ["<x-only hex>"]}`, response `{"aid": "<40-char hex>"}`. The AID is `sha256("openamp-aid-v1" || sorted pubkey hex)` truncated to 20 bytes. Registering the same key set twice returns the same AID and leaves the stored record untouched. `pubkeys[0]` is the active enclave key. A pubkey that already belongs to another account is refused (409).
 
 An account of one key needs no signature. A new account of several (at most 16) also carries `"sigs": ["<sig hex>", ...]`, one BIP340 signature per key in the order of `pubkeys`, over `tagged_hash("openamp-register-v1", aid)` with the AID as its 20 bytes: a key joins an account only with its holder's agreement. The keys of a new account are lowercase hex and distinct, and the body is at most 64 KiB (413 past that). Anything else is refused with 400.
 
 Accounts that spend from the same active key are one holder. A freeze, a velocity limit, a vest and a pledge on any of them bind them all; a recipient is judged on the categories of all of them; and balances, holder caps and the ownership report count them once, under the account registered with that key alone, or the smallest AID when there is none.
+
+**`GET /v1/users/{aid}`** has three states for a known or unknown AID: `404` when unregistered; `{"aid", "pubkeys"}` to an unauthenticated caller (omitting `categories` and `frozen` rather than defaulting them); and `{"aid", "pubkeys", "categories": [...], "frozen": false|true}` (always emitting explicit `"categories": []` and `"frozen": false` when clean) when authenticated on HTTP `GET` by one of the account's registered keys with a fresh, single-use `openamp-challenge-v1` signature (below). Raw `categories` are also omitted from `GET /v1/log` (which records only `categories_hash`), whereas `POST /v1/issuer/freeze` events (`{"aid", "frozen"}`) remain recorded in the public transparency log (`GET /v1/log`) as auditable issuer enforcement actions.
+
+**Account-key challenge authentication (`openamp-challenge-v1`)** gates private holder disclosures on `GET /v1/users/{aid}` and `GET /v1/eligibility`:
+
+- Challenge string (printable non-space ASCII): `openamp-challenge-v1|<method>|<target>|<unix_seconds>|<nonce>`, where `<method>` must be `GET` (`HEAD` and other HTTP methods carrying challenge credentials are rejected with 401), `<target>` is the `/v1/...` route path plus any non-auth query parameters, `<unix_seconds>` is within `[-300s, +60s]` of the server's clock, and `<nonce>` is 8 to 128 characters from `[0-9a-zA-Z_-]`.
+- Signature: 128-hex BIP340 Schnorr signature over `tagged_hash("openamp-challenge-v1", utf8_bytes(challenge))` (matching `Signer.openampSignChallenge(challenge)`). The `openamp-challenge-v1|` prefix is reserved for the wallet's own authenticated `openampd` reads; user-facing generic challenge-signing cards and deep links must refuse raw strings starting with `openamp-challenge-v1|` so external sites cannot phish a read capability over the holder's private policy state.
+- Transport: HTTP headers `X-OpenAMP-Challenge` and `X-OpenAMP-Signature` (plus optional `X-OpenAMP-Pubkey` 64-hex lowercase x-only key, required only when authenticating an unregistered `aid=` without `key=`), or query parameters `challenge`, `sig` and optional `pubkey` (never mixed across headers and query). Each verified challenge is single-use across its timestamp window in server memory (a daemon restart clears in-memory replay entries within the active `[-300s, +60s]` window, an accepted bound for read-only disclosures; capacity saturation fails closed with 429 and `Retry-After`); malformed, wrong-key, skewed or replayed challenges are rejected with 401.
 
 **`GET /v1/users/{aid}/address?asset=<id>`** returns everything a wallet needs to receive and later spend from its enclave. With `&confidential=1` the primary `address` is the blinded (blech32) form instead; either way both forms are returned, and either way the server imports the enclave script and its blinding key into the watch wallet so later blinded receipts to this enclave stay readable:
 
@@ -81,7 +89,7 @@ Accounts that spend from the same active key are one holder. A freeze, a velocit
 - For a co-signed asset it runs the same rule check a co-sign runs, over a receipt of `atoms` (default 1) by the party: registration, a freeze, categories, category windows, the lock-in and holder caps (read from the chain). Without `from` the seller is nobody in particular, so only rules that bind every sale apply; with `from` (the seller's AID) that seller's velocity, vesting, pledges and freeze count too. `key=<x-only>` names an account by its single key instead of `aid`.
 - For a network-enforced asset it reads the current policy: the party's key (`key=`, or the first key of a registered `aid`) must be on the whitelist with its receive window open, and `atoms` within the transfer limit; `from=<x-only>` checks the seller's own entry and lockup.
 
-A refusal is an answer, not an error (200):
+A refusal is an answer, not an error (200). An unauthenticated caller receives only the bare `eligible` boolean for the stated trade (`{"asset", "enforcement", "aid"|"key", "atoms", "height", "eligible": false}`), omitting `code`, `reason`, `onboarding` and `operator_onboarding`. Because `eligible` itself is a public yes/no bit evaluated against the asset's public rules and chain state, callers can still infer coarse pass/fail outcomes for a queried `(asset, party, atoms[, from])` tuple (for instance on a single-rule asset or by comparing queries with and without `from=`), while exact refusal codes, balance/velocity figures and onboarding links require a valid `openamp-challenge-v1` signed by the party's key:
 
 ```json
 {"asset": "...", "enforcement": "cosign", "aid": "...", "atoms": 100, "height": 104,
@@ -90,7 +98,7 @@ A refusal is an answer, not an error (200):
  "onboarding": {"name": "Bond Issuer Ltd", "url": "https://bonds.example/apply"}}
 ```
 
-With `-onboarding` set, a refusal also carries `operator_onboarding`, the operator's page, so a wallet can try the asset's registry entry between the asset's own page and the operator's. `code` is one of `unregistered`, `frozen`, `sender_frozen`, `category`, `category_denied`, `lockin`, `holder_cap`, `velocity`, `vesting`, `pledged`, `not_whitelisted`, `receive_window`, `limit`, `sender_not_whitelisted`, `sender_locked`, or `rules` for anything else; a wallet chooses its words by it. `onboarding` comes with every refusal: the page the issuer set (`POST /v1/issuer/onboarding`), else `https://` plus the domain the issuance contract names, else absent. A missing `asset` or party is 400, an unknown asset or seller 404, a network-enforced asset with no published policy 409.
+With `-onboarding` set, an authenticated refusal also carries `operator_onboarding`, the operator's page, so a wallet can try the asset's registry entry between the asset's own page and the operator's. When `from=` names a different party (on both co-signed and network-enforced assets), each party's signature unlocks only its own side's refusal details (or an asset-wide public rule) before onboarding hints are attached, and never the counterparty's private category, freeze, whitelist/window or velocity/vesting/pledge state. `code` is one of `unregistered`, `frozen`, `sender_frozen`, `category`, `category_denied`, `lockin`, `holder_cap`, `velocity`, `vesting`, `pledged`, `not_whitelisted`, `receive_window`, `limit`, `sender_not_whitelisted`, `sender_locked`, or `rules` for anything else; a wallet chooses its words by it. `onboarding` comes with every disclosed refusal: the page the issuer set (`POST /v1/issuer/onboarding`), else `https://` plus the domain the issuance contract names, else absent. A missing `asset` or party is 400, an unknown asset or seller 404, a network-enforced asset with no published policy 409, an invalid challenge 401, and replay-table saturation 429 (`Retry-After`).
 
 **`POST /v1/transfers`**, body:
 
@@ -111,7 +119,7 @@ With `-onboarding` set, a refusal also carries `operator_onboarding`, the operat
 
 The wallet signs each sighash with BIP340 Schnorr under its enclave key. Pending transfers, burns and clawbacks expire after 72 hours.
 
-**`POST /v1/transfers/{id}/complete`**, body `{"sigs": {"<input index>": "<64-byte schnorr sig hex>"}}`. The server verifies the holder's signatures, runs the policy engine, attaches the policy signatures and its own fee-input signature, broadcasts, and returns `{"txid": "..."}`. A policy refusal returns 403 with the reason.
+**`POST /v1/transfers/{id}/complete`**, body `{"sigs": {"<input index>": "<64-byte schnorr sig hex>"}}`. The server verifies the holder's signatures, runs the policy engine, attaches the policy signatures and its own fee-input signature, broadcasts, and returns `{"txid": "..."}`. A policy refusal returns 403 with the reason (recipient-side refusals always answer generically as `"transfer refused by policy"`).
 
 **`POST /v1/cosign`** for self-built transactions (the sender attaches its own ordinary-asset fee). Self-built flows are transparent-only: a transaction containing blinded outputs, or claiming a blinded enclave coin as an input, is refused whatever the asset — per-transfer confidentiality lives in the hosted flow. Body:
 
@@ -132,7 +140,7 @@ Witness stack for an enclave input, bottom to top: `<policy sig> <user sig> <lea
 
 **Trades: check first, then let this server broadcast.** A trade of a restricted asset against another asset in one transaction (delivery against payment) goes through this endpoint in two steps.
 
-- **`POST /v1/check` first.** The same body, every check, and nothing signed, recorded or written to the transparency log. A refusal costs nobody a signature. Anyone may check. A 403 response gives only a coarse refusal and the rule code when available. Include the sender's valid `sender_sig` (the signature a plain co-sign needs) for the detailed reason. The server logs every 403 with the caller's address.
+- **`POST /v1/check` first.** The same body, every check, and nothing signed, recorded or written to the transparency log. A refusal costs nobody a signature. Anyone may check. Without `sender_sig`, a 403 response gives only a coarse refusal (naming the rule code only for non-private sender/asset rules); include the sender's valid `sender_sig` (the signature a plain co-sign needs) for detailed reasons on the sender's own restrictions. Recipient-side refusals (`frozen`, `category`, `category_denied`, `holder_cap`) are always generic (`"transfer refused by policy"`), even with `sender_sig`, matching live `/v1/cosign` and `/v1/transfers/{id}/complete` refusals. The server logs every 403 with the caller's address.
 - **`/v1/cosign` with `"broadcast": true` once every party has signed.** This server then completes the sender's enclave inputs and broadcasts the transaction itself, so its signature never exists apart from a broadcast. The request adds three things:
   - `user_sigs`: the sender's signature for each claimed input, keyed by index. This server checks each one against the sighash it computes.
   - `expires_at`: a Unix time.

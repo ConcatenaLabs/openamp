@@ -66,6 +66,12 @@ type movement struct {
 	sellerOnly bool
 	sellerSent uint64
 	onlyIssuer bool
+
+	// recipientOnly judges only recipient and asset-wide rules (categories,
+	// category-deny windows, lockin, holder caps), excluding sender-specific
+	// checks (sender_frozen, pledged, velocity, vesting). When sender is non-nil,
+	// its AID is checked against rules.PrimaryAIDs inside judge's rules snapshot.
+	recipientOnly bool
 }
 
 // same reports whether rec records the movement being judged.
@@ -291,7 +297,10 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 	// Accounts that spend from the sender's active key share one enclave, so
 	// the pledge, the velocity window and the vest are judged across all of
 	// them. With a single account the set is that account alone.
-	peers := enclavePeers(st, sender)
+	var peers map[string]bool
+	if !m.recipientOnly {
+		peers = enclavePeers(st, sender)
+	}
 	senderAID := ""
 	if sender != nil {
 		senderAID = sender.AID
@@ -342,16 +351,18 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 	// nothing below. See internal/store/pledge.go for why that is the honest
 	// construction and what it costs the lender. Pledges on every account that
 	// spends from this key add.
-	if pledged := pledgedAcross(st, asset.ID, peers); pledged > 0 && leaving > 0 {
-		if err := holdings(); err != nil {
-			return nil, err
-		}
-		if available < leaving || available-leaving < pledged {
-			return nil, refuseCode("pledged",
-				"%d atoms are pledged as loan collateral; this transfer "+
-					"would leave %s holding %d%s. Repay or settle the loan "+
-					"first, or ask the issuer to release the pledge",
-				pledged, senderAID, saturatingSub(available, leaving), inFlightNote(fl.leaving))
+	if !m.recipientOnly {
+		if pledged := pledgedAcross(st, asset.ID, peers); pledged > 0 && leaving > 0 {
+			if err := holdings(); err != nil {
+				return nil, err
+			}
+			if available < leaving || available-leaving < pledged {
+				return nil, refuseCode("pledged",
+					"%d atoms are pledged as loan collateral; this transfer "+
+						"would leave %s holding %d%s. Repay or settle the loan "+
+						"first, or ask the issuer to release the pledge",
+					pledged, senderAID, saturatingSub(available, leaving), inFlightNote(fl.leaving))
+			}
 		}
 	}
 
@@ -365,7 +376,7 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 	// treasury) is exempt from the lock-in and the Reg S category-deny windows,
 	// so it can deliver to investors during a lockup. Every other rule still
 	// applies to it.
-	senderIsPrimary := slices.Contains(rules.PrimaryAIDs, senderAID)
+	senderIsPrimary := senderAID != "" && slices.Contains(rules.PrimaryAIDs, senderAID)
 
 	// Category gating (issuer exempt as conversion/redemption counterparty).
 	if !m.sellerOnly && len(rules.AllowedCategories) > 0 {
@@ -419,7 +430,7 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 
 	// Velocity. A movement in flight counts, and this one counts once however
 	// often it is asked for.
-	if rules.VelocityMaxAtoms > 0 && rules.VelocityWindowBlocks > 0 {
+	if !m.recipientOnly && rules.VelocityMaxAtoms > 0 && rules.VelocityWindowBlocks > 0 {
 		if !in.haveNow {
 			return nil, errNeedClock
 		}
@@ -441,7 +452,8 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 
 	// Holder cap, per-category caps and vesting need the holdings.
 	needCapHoldings := !m.sellerOnly && (rules.HolderCap > 0 || len(rules.HolderCapsByCategory) > 0)
-	if needCapHoldings || len(rules.Vesting) > 0 {
+	needVestHoldings := !m.recipientOnly && len(rules.Vesting) > 0
+	if needCapHoldings || needVestHoldings {
 		if err := holdings(); err != nil {
 			return nil, err
 		}
@@ -506,12 +518,14 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 		// Each vest that names any account on this key is checked against the
 		// shared balance, so the strictest lock binds and two records of one
 		// lock do not add. A burn leaves the enclave as a transfer does.
-		for _, vest := range rules.Vesting {
-			if !peers[vest.AID] || vest.UntilHeight <= height {
-				continue
-			}
-			if available < leaving || available-leaving < vest.Atoms {
-				return nil, refuseCode("vesting", "vesting: %d atoms locked until height %d%s", vest.Atoms, vest.UntilHeight, inFlightNote(fl.leaving))
+		if !m.recipientOnly {
+			for _, vest := range rules.Vesting {
+				if !peers[vest.AID] || vest.UntilHeight <= height {
+					continue
+				}
+				if available < leaving || available-leaving < vest.Atoms {
+					return nil, refuseCode("vesting", "vesting: %d atoms locked until height %d%s", vest.Atoms, vest.UntilHeight, inFlightNote(fl.leaving))
+				}
 			}
 		}
 	}
@@ -663,6 +677,18 @@ func (s *Server) checkSellerRules(asset *store.Asset, sender *store.User, sent u
 	_, _, err := s.decide(&movement{
 		asset: asset, sender: sender, height: height,
 		sellerOnly: true, sellerSent: sent, onlyIssuer: onlyIssuer,
+	}, nil)
+	return err
+}
+
+// checkRecipientRules evaluates only recipient and asset-wide rules (categories,
+// category-deny windows, lockin, holder caps) at height, excluding sender-specific
+// checks (sender_frozen, pledged, velocity, vesting). When sender is non-nil,
+// its AID is resolved against rules.PrimaryAIDs inside judge's store snapshot.
+func (s *Server) checkRecipientRules(asset *store.Asset, sender *store.User, recipients map[string]uint64, height int64) error {
+	_, _, err := s.decide(&movement{
+		asset: asset, sender: sender, recipients: recipients, height: height,
+		recipientOnly: true,
 	}, nil)
 	return err
 }
