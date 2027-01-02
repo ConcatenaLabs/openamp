@@ -10,9 +10,9 @@ enclave coin and the buyer's payment coin in, the asset to the buyer's enclave
 and the payment to the seller out. Then:
 
   1. POST /v1/check approves the trade and signs, records and logs nothing;
-     a trade to an account without the asset's category is refused there with
-     its code, and still nothing is logged; eligibility names the operator's
-     page (-onboarding) beside the asset's own;
+     a trade to an account without the asset's category is refused there
+     generically, and still nothing is logged; authenticated eligibility names
+     the rule code and the operator's page (-onboarding) beside the asset's own;
   2. POST /v1/cosign with "broadcast": true refuses an expiry signature that is
      not the seller's (400), an expiry already past (403 "expired"), and a
      seller signature that is not over the input (409, nothing in the mempool);
@@ -332,7 +332,7 @@ class DvPE2E(BitcoinTestFramework):
         assert ok == {"ok": True, "atoms": 400}, ok
         bad, _ = trade("other")
         st, body = self.api("POST", "/v1/check", dict(req, tx=bad.serialize().hex()), expect=None)
-        assert st == 403 and "category" in body["error"], body
+        assert st == 403 and body["error"] == "transfer refused by policy", body
         assert log_len() == before, "a dry run left a log entry"
         elig_path = "/v1/eligibility?asset=%s&aid=%s" % (asset, aids["other"])
         e_public = self.api("GET", elig_path)[1]

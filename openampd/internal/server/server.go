@@ -569,12 +569,18 @@ type publicUser struct {
 	Pubkeys []string `json:"pubkeys"`
 }
 
+type authenticatedUser struct {
+	AID        string   `json:"aid"`
+	Pubkeys    []string `json:"pubkeys"`
+	Categories []string `json:"categories"`
+	Frozen     bool     `json:"frozen"`
+}
+
 func (s *Server) handleUser(w http.ResponseWriter, r *http.Request) {
 	aid := r.PathValue("aid")
-	now := s.wallClock()
-	in, authErr := parseChallengeInput(r, now)
+	in, authErr := parseChallengeInput(r, s.wallClock())
 	if authErr != nil {
-		httpErr(w, authErr.status, "%s", authErr.msg)
+		writeAuthFailure(w, authErr)
 		return
 	}
 	var user *store.User
@@ -600,15 +606,24 @@ func (s *Server) handleUser(w http.ResponseWriter, r *http.Request) {
 	} else if in.pubHex != "" && store.AID([]string{in.pubHex}) == aid {
 		allowed = []string{in.pubHex}
 	}
-	if _, authErr := s.verifyChallenge(in, allowed, now); authErr != nil {
-		httpErr(w, authErr.status, "%s", authErr.msg)
+	if _, authErr := s.verifyChallenge(in, allowed); authErr != nil {
+		writeAuthFailure(w, authErr)
 		return
 	}
 	if user == nil {
 		httpErr(w, 404, "unknown aid")
 		return
 	}
-	httpJSON(w, user)
+	cats := user.Categories
+	if cats == nil {
+		cats = []string{}
+	}
+	httpJSON(w, authenticatedUser{
+		AID:        user.AID,
+		Pubkeys:    user.Pubkeys,
+		Categories: cats,
+		Frozen:     user.Frozen,
+	})
 }
 
 func (s *Server) handleAssets(w http.ResponseWriter, r *http.Request) {

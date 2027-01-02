@@ -12,8 +12,9 @@ openampd issues an asset to alice with a category rule and a holder cap, then:
   1. bob, registered but without the category, is told he is not eligible,
      with the rule's code and reason, and where to ask: first the contract's
      domain, then the page the issuer sets;
-  2. a hosted transfer alice -> bob is refused at /complete with the same
-     reason the eligibility answer gave, and nothing is broadcast;
+  2. a hosted transfer alice -> bob is refused at /complete with the generic
+     policy refusal (hiding bob's category status from alice), and nothing is
+     broadcast;
   3. the issuer grants bob the category: eligibility says yes, and the same
      transfer now settles and confirms;
   4. with a holder cap of 3 now reached (alice, bob, and the issuer, which
@@ -193,10 +194,10 @@ class EligibilityE2E(BitcoinTestFramework):
         self.rec("bob_with_issuer_page", e)
         assert self.api("GET", "/v1/assets/" + asset)[1]["onboarding"]["url"] == "https://bonds.example/apply"
 
-        # 2. The same refusal from a real co-sign, and nothing broadcast.
+        # 2. A real co-sign refuses generically (hiding bob's category status from alice), and nothing is broadcast.
         mempool_before = self.nodes[0].getrawmempool()
         status, body = self.transfer(keys["alice"], aids["alice"], aids["bob"], asset, 100, expect=403)
-        assert e["reason"] in body["error"], (e["reason"], body)
+        assert body["error"] == "transfer refused by policy", body
         assert self.nodes[0].getrawmempool() == mempool_before
         self.rec("cosign_refusal", body)
 
@@ -219,7 +220,10 @@ class EligibilityE2E(BitcoinTestFramework):
         assert e2["eligible"], e2
         self.rec("holder_cap", {"carol": e, "bob_again": e2})
 
-        # 5. Unregistered and frozen, plus GET /v1/users/{aid} privacy gating.
+        # 5. Unregistered and frozen, plus GET /v1/users/{aid} privacy gating (explicit clean vs populated vs omitted).
+        u_issuer_auth = self.api("GET", "/v1/users/" + aids["issuer"],
+                                 extra_headers=self.challenge_headers(keys["issuer"], "GET", "/v1/users/" + aids["issuer"]))[1]
+        assert u_issuer_auth.get("categories") == [] and u_issuer_auth.get("frozen") is False, u_issuer_auth
         unreg_key = generate_privkey()
         unreg_xonly = compute_xonly_pubkey(unreg_key)[0].hex()
         unreg_aid = hashlib.sha256(("openamp-aid-v1" + unreg_xonly).encode()).hexdigest()[:40]

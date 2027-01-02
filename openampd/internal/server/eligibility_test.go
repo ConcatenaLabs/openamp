@@ -126,7 +126,7 @@ func mustRefuse(t *testing.T, s *Server, params map[string]string, wantCode stri
 	if party == "" {
 		party = params["key"]
 	}
-	if params["from"] != "" && (wantCode == "sender_frozen" || wantCode == "velocity" || wantCode == "vesting" || wantCode == "pledged") {
+	if params["from"] != "" && (wantCode == "sender_frozen" || wantCode == "velocity" || wantCode == "vesting" || wantCode == "pledged" || wantCode == "sender_not_whitelisted" || wantCode == "sender_locked") {
 		party = params["from"]
 	}
 	pub, reg := testPubForParty(s, party)

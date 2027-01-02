@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -54,10 +53,9 @@ type eligibility struct {
 // a valid openamp-challenge-v1 signed by the party's own account key. Nothing is
 // signed or recorded, so a quote may call it freely.
 func (s *Server) handleEligibility(w http.ResponseWriter, r *http.Request) {
-	now := s.wallClock()
-	in, authErr := parseChallengeInput(r, now)
+	in, authErr := parseChallengeInput(r, s.wallClock())
 	if authErr != nil {
-		httpErr(w, authErr.status, "%s", authErr.msg)
+		writeAuthFailure(w, authErr)
 		return
 	}
 	q := r.URL.Query()
@@ -100,9 +98,9 @@ func (s *Server) handleEligibility(w http.ResponseWriter, r *http.Request) {
 		var allowed []string
 		allowed = append(allowed, recPubs...)
 		allowed = append(allowed, sendPubs...)
-		matched, verifyErr := s.verifyChallenge(in, allowed, now)
+		matched, verifyErr := s.verifyChallenge(in, allowed)
 		if verifyErr != nil {
-			httpErr(w, verifyErr.status, "%s", verifyErr.msg)
+			writeAuthFailure(w, verifyErr)
 			return
 		}
 		authRecipient = containsHexKey(recPubs, matched)
@@ -130,9 +128,15 @@ func (s *Server) handleEligibility(w http.ResponseWriter, r *http.Request) {
 		httpJSON(w, out)
 		return
 	}
-	if !out.Eligible && asset.Enforcement != "damp" {
-		if err := s.scopeCosignEligibilityRefusal(out, asset, aidParam, keyParam, fromParam, authRecipient, authSender); err != nil {
-			httpErr(w, 503, "eligibility: %v", err)
+	if !out.Eligible {
+		var scopeErr error
+		if asset.Enforcement == "damp" {
+			scopeErr = s.scopeDampEligibilityRefusal(out, asset, aidParam, keyParam, fromParam, authRecipient, authSender)
+		} else {
+			scopeErr = s.scopeCosignEligibilityRefusal(out, asset, aidParam, keyParam, fromParam, authRecipient, authSender)
+		}
+		if scopeErr != nil {
+			httpErr(w, 503, "eligibility: %v", scopeErr)
 			return
 		}
 	}
@@ -246,8 +250,7 @@ func (s *Server) scopeCosignEligibilityRefusal(out *eligibility, asset *store.As
 	}
 	if authRecipient {
 		recOnly := &eligibility{Asset: asset.ID, Enforcement: "cosign", Atoms: out.Atoms, Height: out.Height}
-		primarySender := sender != nil && slices.Contains(asset.Rules.PrimaryAIDs, sender.AID)
-		if err := s.cosignRecipientOnlyEligibility(recOnly, asset, aid, key, primarySender); err != nil {
+		if err := s.cosignRecipientOnlyEligibility(recOnly, asset, aid, key, sender); err != nil {
 			return err
 		}
 		if !recOnly.Eligible {
@@ -284,7 +287,78 @@ func (s *Server) scopeCosignEligibilityRefusal(out *eligibility, asset *store.As
 	return nil
 }
 
-func (s *Server) cosignRecipientOnlyEligibility(out *eligibility, asset *store.Asset, aid, key string, primarySender bool) error {
+// scopeDampEligibilityRefusal ensures a two-party (from != "") OpenDAMP
+// eligibility query authenticated by only one side discloses only that signer's
+// own refusal reasons (or the public per-transfer atom limit) before onboarding
+// hints are attached, never leaking the unauthenticated counterparty's
+// whitelist membership or height lockup window.
+func (s *Server) scopeDampEligibilityRefusal(out *eligibility, asset *store.Asset, aid, key, from string, authRecipient, authSender bool) error {
+	if authRecipient && (from == "" || authSender) {
+		return nil
+	}
+	if from != "" {
+		if fk, err := xonlyParam("from", from); err == nil && strings.EqualFold(fk, out.Key) {
+			return nil
+		}
+	}
+	if authRecipient {
+		recOnly := &eligibility{Asset: asset.ID, Enforcement: "damp", Atoms: out.Atoms, Height: out.Height}
+		if err := s.dampEligibility(recOnly, asset, aid, key, ""); err != nil {
+			return err
+		}
+		if !recOnly.Eligible {
+			out.Code = recOnly.Code
+			out.Reason = recOnly.Reason
+		} else {
+			redactEligibility(out)
+		}
+		return nil
+	}
+	if authSender && from != "" {
+		fk, err := xonlyParam("from", from)
+		if err != nil {
+			return err
+		}
+		entries := s.dampHolderList(asset)
+		tip := uint32(0)
+		if out.Height > 0 {
+			tip = uint32(out.Height)
+		}
+		var se damp.PredicateEntry
+		found := false
+		for _, e := range entries {
+			if strings.EqualFold(e.Key, fk) {
+				se = e
+				found = true
+				break
+			}
+		}
+		if !found {
+			out.Code = "sender_not_whitelisted"
+			out.Reason = "the seller's key is not on the asset's whitelist"
+			return nil
+		}
+		if se.SendAfter > tip {
+			out.Code = "sender_locked"
+			out.Reason = "the seller may send the asset from height " + strconv.FormatUint(uint64(se.SendAfter), 10)
+			return nil
+		}
+		if latest, ok := s.st.LatestSnapshot(asset.ID); ok {
+			var snap damp.Snapshot
+			if err := json.Unmarshal(latest.Canonical, &snap); err == nil && snap.Predicates.Limit != nil && out.Atoms > *snap.Predicates.Limit {
+				out.Code = "limit"
+				out.Reason = "one transfer of the asset may carry at most " + strconv.FormatUint(*snap.Predicates.Limit, 10) + " atoms"
+				return nil
+			}
+		}
+		redactEligibility(out)
+		return nil
+	}
+	redactEligibility(out)
+	return nil
+}
+
+func (s *Server) cosignRecipientOnlyEligibility(out *eligibility, asset *store.Asset, aid, key string, sender *store.User) error {
 	if aid == "" {
 		k, err := xonlyParam("key", key)
 		if err != nil {
@@ -310,14 +384,7 @@ func (s *Server) cosignRecipientOnlyEligibility(out *eligibility, asset *store.A
 		out.Reason = "this account is frozen by the issuer"
 		return nil
 	}
-	_, _, err := s.decide(&movement{
-		asset:         asset,
-		sender:        &store.User{},
-		recipients:    map[string]uint64{aid: out.Atoms},
-		height:        out.Height,
-		primarySender: primarySender,
-	}, nil)
-	if err != nil {
+	if err := s.checkRecipientRules(asset, sender, map[string]uint64{aid: out.Atoms}, out.Height); err != nil {
 		pr, ok := err.(*PolicyRefusal)
 		if !ok {
 			return err
@@ -383,10 +450,11 @@ func (s *Server) cosignEligibility(out *eligibility, asset *store.Asset, aid, ke
 		return nil
 	}
 	recipients := map[string]uint64{aid: out.Atoms}
+	var err error
 	if sender == nil {
-		// Nobody in particular: no history, no vesting, no pledge, not a
-		// primary sender. An empty AID matches no record and no rule entry.
-		sender = &store.User{}
+		// Nobody in particular: evaluate recipient and asset-wide rules only,
+		// excluding sender-specific velocity, vesting, and pledge checks.
+		err = s.checkRecipientRules(asset, nil, recipients, out.Height)
 	} else {
 		if s.senderFrozen(sender) {
 			out.Code = "sender_frozen"
@@ -396,8 +464,9 @@ func (s *Server) cosignEligibility(out *eligibility, asset *store.Asset, aid, ke
 		if sender.AID == aid {
 			recipients = map[string]uint64{} // a holder moving its own coins receives nothing
 		}
+		err = s.checkRules(asset, sender, recipients, 0, out.Height)
 	}
-	if err := s.checkRules(asset, sender, recipients, 0, out.Height); err != nil {
+	if err != nil {
 		pr, ok := err.(*PolicyRefusal)
 		if !ok {
 			return err
@@ -431,6 +500,13 @@ func (s *Server) dampEligibility(out *eligibility, asset *store.Asset, aid, key,
 	if err != nil {
 		return err
 	}
+	var fk string
+	if from != "" {
+		fk, err = xonlyParam("from", from)
+		if err != nil {
+			return err
+		}
+	}
 	out.Key = k
 	entries := s.dampHolderList(asset)
 	if len(entries) == 0 {
@@ -462,10 +538,6 @@ func (s *Server) dampEligibility(out *eligibility, asset *store.Asset, aid, key,
 		return nil
 	}
 	if from != "" {
-		fk, err := xonlyParam("from", from)
-		if err != nil {
-			return err
-		}
 		se, ok := find(fk)
 		if !ok {
 			out.Code = "sender_not_whitelisted"
