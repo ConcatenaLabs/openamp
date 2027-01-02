@@ -139,11 +139,13 @@ class DvPE2E(BitcoinTestFramework):
             with open(EVIDENCE, "w") as f:
                 json.dump(self.out, f, indent=1, default=str)
 
-    def api(self, method, path, body=None, token=None, expect=200):
+    def api(self, method, path, body=None, token=None, extra_headers=None, expect=200):
         conn = http.client.HTTPConnection("127.0.0.1", self.amp_port, timeout=60)
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
+        if extra_headers:
+            headers.update(extra_headers)
         conn.request(method, path, json.dumps(body) if body is not None else None, headers)
         resp = conn.getresponse()
         data = resp.read().decode()
@@ -332,7 +334,14 @@ class DvPE2E(BitcoinTestFramework):
         st, body = self.api("POST", "/v1/check", dict(req, tx=bad.serialize().hex()), expect=None)
         assert st == 403 and "category" in body["error"], body
         assert log_len() == before, "a dry run left a log entry"
-        e = self.api("GET", "/v1/eligibility?asset=%s&aid=%s" % (asset, aids["other"]))[1]
+        elig_path = "/v1/eligibility?asset=%s&aid=%s" % (asset, aids["other"])
+        e_public = self.api("GET", elig_path)[1]
+        assert not e_public["eligible"] and "code" not in e_public, e_public
+        chal = "openamp-challenge-v1|GET|%s|%d|dvpother12345678" % (elig_path, int(time.time()))
+        chal_sig = sign_schnorr(keys["other"], tagged("openamp-challenge-v1", chal.encode())).hex()
+        e = self.api("GET", elig_path, extra_headers={
+            "X-OpenAMP-Challenge": chal, "X-OpenAMP-Signature": chal_sig,
+        })[1]
         assert e["code"] == "category" and e["operator_onboarding"] == {"name": "Test Operator", "url": "https://operator.example/apply"}, e
         self.rec("check", {"approved": ok, "refused": body, "log_entries_added": 0, "eligibility": e})
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -47,18 +48,26 @@ type eligibility struct {
 // current policy's whitelist: the party's key must be listed, its receive window
 // open, and `atoms` within the transfer limit.
 //
-// A refusal is an answer, not an error: 200 with eligible:false, a code, the
-// reason and, where the issuer has said or the contract names a domain, where
-// to ask for approval. Nothing is signed or recorded, so a quote may call it
-// freely.
+// A refusal is an answer, not an error: 200 with eligible:false. Unauthenticated
+// callers receive only the bare eligible boolean for the stated trade; refusal
+// codes, reasons, and onboarding hints are disclosed only when the request carries
+// a valid openamp-challenge-v1 signed by the party's own account key. Nothing is
+// signed or recorded, so a quote may call it freely.
 func (s *Server) handleEligibility(w http.ResponseWriter, r *http.Request) {
+	now := s.wallClock()
+	in, authErr := parseChallengeInput(r, now)
+	if authErr != nil {
+		httpErr(w, authErr.status, "%s", authErr.msg)
+		return
+	}
 	q := r.URL.Query()
 	assetID := q.Get("asset")
 	if assetID == "" {
 		httpErr(w, 400, "asset is required")
 		return
 	}
-	if q.Get("aid") == "" && q.Get("key") == "" {
+	aidParam, keyParam, fromParam := q.Get("aid"), q.Get("key"), q.Get("from")
+	if aidParam == "" && keyParam == "" {
 		httpErr(w, 400, "aid or key is required")
 		return
 	}
@@ -84,13 +93,29 @@ func (s *Server) handleEligibility(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 404, "unknown asset")
 		return
 	}
+
+	var authRecipient, authSender bool
+	if in != nil {
+		recPubs, sendPubs := s.eligibilityAuthKeys(asset, aidParam, keyParam, fromParam, in.pubHex)
+		var allowed []string
+		allowed = append(allowed, recPubs...)
+		allowed = append(allowed, sendPubs...)
+		matched, verifyErr := s.verifyChallenge(in, allowed, now)
+		if verifyErr != nil {
+			httpErr(w, verifyErr.status, "%s", verifyErr.msg)
+			return
+		}
+		authRecipient = containsHexKey(recPubs, matched)
+		authSender = fromParam != "" && containsHexKey(sendPubs, matched)
+	}
+
 	out := &eligibility{Asset: asset.ID, Enforcement: "cosign", Atoms: atoms, Height: height}
 	var err error
 	if asset.Enforcement == "damp" {
 		out.Enforcement = "damp"
-		err = s.dampEligibility(out, asset, q.Get("aid"), q.Get("key"), q.Get("from"))
+		err = s.dampEligibility(out, asset, aidParam, keyParam, fromParam)
 	} else {
-		err = s.cosignEligibility(out, asset, q.Get("aid"), q.Get("key"), q.Get("from"))
+		err = s.cosignEligibility(out, asset, aidParam, keyParam, fromParam)
 	}
 	if err != nil {
 		if e, ok := err.(*httpError); ok {
@@ -100,11 +125,212 @@ func (s *Server) handleEligibility(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 503, "eligibility: %v", err)
 		return
 	}
-	if !out.Eligible {
+	if in == nil {
+		redactEligibility(out)
+		httpJSON(w, out)
+		return
+	}
+	if !out.Eligible && asset.Enforcement != "damp" {
+		if err := s.scopeCosignEligibilityRefusal(out, asset, aidParam, keyParam, fromParam, authRecipient, authSender); err != nil {
+			httpErr(w, 503, "eligibility: %v", err)
+			return
+		}
+	}
+	if !out.Eligible && out.Code != "" {
 		out.Onboarding = onboardingFor(asset)
 		out.OperatorOnboarding = s.cfg.Onboarding
 	}
 	httpJSON(w, out)
+}
+
+func redactEligibility(out *eligibility) {
+	out.Code = ""
+	out.Reason = ""
+	out.Onboarding = nil
+	out.OperatorOnboarding = nil
+}
+
+func containsHexKey(keys []string, want string) bool {
+	for _, k := range keys {
+		if strings.EqualFold(k, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// eligibilityAuthKeys collects the account pubkeys eligible to authenticate an
+// eligibility query for recipient (aid/key) and optional seller (from).
+func (s *Server) eligibilityAuthKeys(asset *store.Asset, aid, key, from, claimPub string) (recPubs, sendPubs []string) {
+	if asset.Enforcement == "damp" {
+		if key == "" {
+			s.st.View(func(st *store.State) {
+				if x, ok := st.Users[aid]; ok {
+					recPubs = append(recPubs, x.Pubkeys...)
+				} else if claimPub != "" && store.AID([]string{claimPub}) == aid {
+					recPubs = append(recPubs, claimPub)
+				}
+			})
+		} else if k, err := xonlyParam("key", key); err == nil {
+			recPubs = append(recPubs, k)
+		}
+		if from != "" {
+			if fk, err := xonlyParam("from", from); err == nil {
+				sendPubs = append(sendPubs, fk)
+			}
+		}
+		return recPubs, sendPubs
+	}
+
+	resolvedAID := aid
+	if resolvedAID == "" {
+		if k, err := xonlyParam("key", key); err == nil {
+			resolvedAID = store.AID([]string{k})
+			recPubs = append(recPubs, k)
+		}
+	}
+	s.st.View(func(st *store.State) {
+		if resolvedAID != "" {
+			if u, ok := st.Users[resolvedAID]; ok {
+				recPubs = append(recPubs, u.Pubkeys...)
+			} else if claimPub != "" && store.AID([]string{claimPub}) == resolvedAID {
+				recPubs = append(recPubs, claimPub)
+			}
+		}
+		if from != "" {
+			if u, ok := st.Users[from]; ok {
+				sendPubs = append(sendPubs, u.Pubkeys...)
+			} else if fk, err := xonlyParam("from", from); err == nil {
+				fromAID := store.AID([]string{fk})
+				if u, ok := st.Users[fromAID]; ok {
+					sendPubs = append(sendPubs, u.Pubkeys...)
+				} else {
+					sendPubs = append(sendPubs, fk)
+				}
+			} else if claimPub != "" && store.AID([]string{claimPub}) == from {
+				sendPubs = append(sendPubs, claimPub)
+			}
+		}
+	})
+	return recPubs, sendPubs
+}
+
+// scopeCosignEligibilityRefusal ensures a two-party (from != "") eligibility
+// query authenticated by only one side discloses only that signer's own refusal
+// reasons and never acts as an oracle over the unauthenticated counterparty's
+// freeze status, categories, or balance/velocity figures.
+func (s *Server) scopeCosignEligibilityRefusal(out *eligibility, asset *store.Asset, aid, key, from string, authRecipient, authSender bool) error {
+	if authRecipient && (from == "" || authSender) {
+		return nil
+	}
+	var recUser, sender *store.User
+	s.st.View(func(st *store.State) {
+		if u, ok := st.Users[out.AID]; ok {
+			cp := *u
+			recUser = &cp
+		}
+		if from != "" {
+			if u, ok := st.Users[from]; ok {
+				cp := *u
+				sender = &cp
+			} else if k, err := xonlyParam("from", from); err == nil {
+				if u, ok := st.Users[store.AID([]string{k})]; ok {
+					cp := *u
+					sender = &cp
+				}
+			}
+		}
+	})
+	if sender != nil && recUser != nil && (sender.AID == recUser.AID || s.peersOf(recUser)[sender.AID]) {
+		return nil
+	}
+	if authRecipient {
+		recOnly := &eligibility{Asset: asset.ID, Enforcement: "cosign", Atoms: out.Atoms, Height: out.Height}
+		primarySender := sender != nil && slices.Contains(asset.Rules.PrimaryAIDs, sender.AID)
+		if err := s.cosignRecipientOnlyEligibility(recOnly, asset, aid, key, primarySender); err != nil {
+			return err
+		}
+		if !recOnly.Eligible {
+			out.Code = recOnly.Code
+			out.Reason = recOnly.Reason
+		} else {
+			redactEligibility(out)
+		}
+		return nil
+	}
+	if authSender && sender != nil {
+		if s.senderFrozen(sender) {
+			out.Code = "sender_frozen"
+			out.Reason = "the seller's account is frozen by the issuer"
+			return nil
+		}
+		onlyIssuer := out.AID != "" && (out.AID == asset.IssuerAID || (recUser != nil && asset.IssuerAID != "" && s.peersOf(recUser)[asset.IssuerAID]))
+		if err := s.checkSellerRules(asset, sender, out.Atoms, onlyIssuer, out.Height); err != nil {
+			pr, ok := err.(*PolicyRefusal)
+			if !ok {
+				return err
+			}
+			out.Code = pr.Code
+			if out.Code == "" {
+				out.Code = "rules"
+			}
+			out.Reason = pr.Reason
+			return nil
+		}
+		redactEligibility(out)
+		return nil
+	}
+	redactEligibility(out)
+	return nil
+}
+
+func (s *Server) cosignRecipientOnlyEligibility(out *eligibility, asset *store.Asset, aid, key string, primarySender bool) error {
+	if aid == "" {
+		k, err := xonlyParam("key", key)
+		if err != nil {
+			return err
+		}
+		aid = store.AID([]string{k})
+	}
+	out.AID = aid
+	var user *store.User
+	s.st.View(func(st *store.State) {
+		if u, ok := st.Users[aid]; ok {
+			cp := *u
+			user = &cp
+		}
+	})
+	if user == nil {
+		out.Code = "unregistered"
+		out.Reason = "this account is not registered with the asset's policy server: register its key first (POST /v1/users)"
+		return nil
+	}
+	if s.recipientFrozen(user, asset) {
+		out.Code = "frozen"
+		out.Reason = "this account is frozen by the issuer"
+		return nil
+	}
+	_, _, err := s.decide(&movement{
+		asset:         asset,
+		sender:        &store.User{},
+		recipients:    map[string]uint64{aid: out.Atoms},
+		height:        out.Height,
+		primarySender: primarySender,
+	}, nil)
+	if err != nil {
+		pr, ok := err.(*PolicyRefusal)
+		if !ok {
+			return err
+		}
+		out.Code = pr.Code
+		if out.Code == "" {
+			out.Code = "rules"
+		}
+		out.Reason = pr.Reason
+		return nil
+	}
+	out.Eligible = true
+	return nil
 }
 
 // httpError carries a client mistake (400, 404) out of the eligibility helpers;

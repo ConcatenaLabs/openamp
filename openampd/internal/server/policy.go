@@ -63,9 +63,10 @@ type movement struct {
 	// sellerOnly judges only the sender's own outflow rules (sender_frozen,
 	// pledged, lockin, velocity, vesting) over sellerSent atoms, independent of
 	// any recipient's identity, categories, or freeze status.
-	sellerOnly bool
-	sellerSent uint64
-	onlyIssuer bool
+	sellerOnly    bool
+	sellerSent    uint64
+	onlyIssuer    bool
+	primarySender bool
 }
 
 // same reports whether rec records the movement being judged.
@@ -365,7 +366,7 @@ func (s *Server) judge(st *store.State, m *movement, in *policyInputs) (*verdict
 	// treasury) is exempt from the lock-in and the Reg S category-deny windows,
 	// so it can deliver to investors during a lockup. Every other rule still
 	// applies to it.
-	senderIsPrimary := slices.Contains(rules.PrimaryAIDs, senderAID)
+	senderIsPrimary := m.primarySender || slices.Contains(rules.PrimaryAIDs, senderAID)
 
 	// Category gating (issuer exempt as conversion/redemption counterparty).
 	if !m.sellerOnly && len(rules.AllowedCategories) > 0 {

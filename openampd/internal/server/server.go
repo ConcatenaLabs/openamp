@@ -3,7 +3,7 @@
 // Wallet surface (no auth, testnet):
 //
 //	POST /v1/users                      register pubkeys -> AID
-//	GET  /v1/users/{aid}                registration status
+//	GET  /v1/users/{aid}                registration status (categories/frozen require openamp-challenge-v1)
 //	GET  /v1/users/{aid}/address        enclave address for an asset (?confidential=1 for the blinded form)
 //	GET  /v1/users/{aid}/balance        confirmed enclave balance
 //	POST /v1/transfers                  hosted transfer build (fee convert/sponsor)
@@ -13,6 +13,7 @@
 //	GET  /v1/supply                     chain-derived circulating supply
 //	GET  /v1/snapshots                  OpenDAMP policy snapshots (latest or ?seq=n)
 //	GET  /v1/log                        transparency log
+//	GET  /v1/eligibility                trade eligibility (refusal details require openamp-challenge-v1)
 //
 // Issuer surface (Bearer token):
 //
@@ -127,6 +128,10 @@ type Server struct {
 	// gate holds the limiters of the wallet surface, made on first use.
 	gatesOnce sync.Once
 	gate      *gates
+
+	// replays guards openamp-challenge-v1 signatures against replay, made on first use.
+	replaysOnce sync.Once
+	replays     *replayGuard
 
 	// watchReconcile guards the watch-wallet rescan reconcile (W-5c) to at
 	// most one run per process start.
@@ -559,14 +564,46 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	httpJSON(w, map[string]string{"aid": aid})
 }
 
+type publicUser struct {
+	AID     string   `json:"aid"`
+	Pubkeys []string `json:"pubkeys"`
+}
+
 func (s *Server) handleUser(w http.ResponseWriter, r *http.Request) {
+	aid := r.PathValue("aid")
+	now := s.wallClock()
+	in, authErr := parseChallengeInput(r, now)
+	if authErr != nil {
+		httpErr(w, authErr.status, "%s", authErr.msg)
+		return
+	}
 	var user *store.User
 	s.st.View(func(st *store.State) {
-		if u, ok := st.Users[r.PathValue("aid")]; ok {
+		if u, ok := st.Users[aid]; ok {
 			cp := *u
+			cp.Pubkeys = slices.Clone(u.Pubkeys)
+			cp.Categories = slices.Clone(u.Categories)
 			user = &cp
 		}
 	})
+	if in == nil {
+		if user == nil {
+			httpErr(w, 404, "unknown aid")
+			return
+		}
+		httpJSON(w, publicUser{AID: user.AID, Pubkeys: user.Pubkeys})
+		return
+	}
+	var allowed []string
+	if user != nil {
+		allowed = user.Pubkeys
+	} else if in.pubHex != "" && store.AID([]string{in.pubHex}) == aid {
+		allowed = []string{in.pubHex}
+	}
+	if _, authErr := s.verifyChallenge(in, allowed, now); authErr != nil {
+		httpErr(w, authErr.status, "%s", authErr.msg)
+		return
+	}
 	if user == nil {
 		httpErr(w, 404, "unknown aid")
 		return
