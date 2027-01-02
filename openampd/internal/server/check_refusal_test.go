@@ -240,60 +240,68 @@ func TestCheckRefusalLogEscapesFields(t *testing.T) {
 	}
 }
 
+func (f *htlcFixture) spendRequest(t *testing.T, flow string) (*elements.Tx, map[string]any) {
+	t.Helper()
+	// Serve the actual previous output to the check or co-sign handler.
+	node := newOA4Node()
+	ts := httptest.NewServer(http.HandlerFunc(node.handler))
+	t.Cleanup(ts.Close)
+	var err error
+	f.s.node, err = rpc.New(ts.URL, "u:p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := &elements.Tx{Version: 2}
+	tx := &elements.Tx{Version: 2, Out: []*elements.TxOut{enclaveOut(t, f.s, f.buyer, f.asset, 100)}}
+	req := map[string]any{"asset": f.asset.ID, "sender_aid": f.seller.AID}
+	switch flow {
+	case "htlc-lock":
+		prev.Out = []*elements.TxOut{enclaveOut(t, f.s, f.seller, f.asset, 100)}
+		tx = f.lockTx(t, 100)
+		req["inputs"] = []int{0}
+		req["htlc_outputs"] = f.req()
+	case "htlc-claim":
+		prev = f.lockTx(t, 100)
+		_, locks, err := f.s.admitHTLCOutputs(prev, f.asset, f.seller, f.req(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.st.Update(func(st *store.State) error {
+			st.HTLCs[locks[0].SPK] = locks[0]
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		req["htlc_inputs"] = []htlcInput{{Input: 0}}
+	case "order-fill":
+		spk := f.orderSpk(t, f.seller, f.tSeq)
+		prev.Out = []*elements.TxOut{f.out(spk, 100)}
+		order := &store.GatedOrder{SPK: hex.EncodeToString(spk), Asset: f.asset.ID, MakerAID: f.seller.AID, Fill: hex.EncodeToString(testFill), Expiry: f.tSeq}
+		if err := f.st.Update(func(st *store.State) error {
+			st.GatedOrders[order.SPK] = order
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		req["order_inputs"] = []orderInput{{Input: 0}}
+	}
+	prev.NormalizeWitness()
+	node.rawTxs[prev.TxID()] = hex.EncodeToString(prev.Serialize())
+	tx.In = []*elements.TxIn{{Prevout: elements.OutPoint{Hash: internalHash(prev.TxID())}, Sequence: 0xffffffff}}
+	tx.NormalizeWitness()
+	req["tx"] = hex.EncodeToString(tx.Serialize())
+	return tx, req
+}
+
 func TestCheckVelocityRefusalForLocksClaimsAndFills(t *testing.T) {
 	for _, flow := range []string{"htlc-lock", "htlc-claim", "order-fill"} {
 		t.Run(flow, func(t *testing.T) {
 			f := newHTLCFixture(t, store.Rules{})
-			// Serve the actual previous output to /v1/check.
-			node := newOA4Node()
-			ts := httptest.NewServer(http.HandlerFunc(node.handler))
-			t.Cleanup(ts.Close)
-			var err error
-			f.s.node, err = rpc.New(ts.URL, "u:p")
-			if err != nil {
-				t.Fatal(err)
-			}
-			prev := &elements.Tx{Version: 2}
-			tx := &elements.Tx{Version: 2, Out: []*elements.TxOut{enclaveOut(t, f.s, f.buyer, f.asset, 100)}}
-			req := map[string]any{"asset": f.asset.ID, "sender_aid": f.seller.AID}
+			tx, req := f.spendRequest(t, flow)
 			action := flow
-			switch flow {
-			case "htlc-lock":
+			if flow == "htlc-lock" {
 				action = "cosign"
-				prev.Out = []*elements.TxOut{enclaveOut(t, f.s, f.seller, f.asset, 100)}
-				tx = f.lockTx(t, 100)
-				req["inputs"] = []int{0}
-				req["htlc_outputs"] = f.req()
-			case "htlc-claim":
-				prev = f.lockTx(t, 100)
-				_, locks, err := f.s.admitHTLCOutputs(prev, f.asset, f.seller, f.req(), false)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := f.st.Update(func(st *store.State) error {
-					st.HTLCs[locks[0].SPK] = locks[0]
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				req["htlc_inputs"] = []htlcInput{{Input: 0}}
-			case "order-fill":
-				spk := f.orderSpk(t, f.seller, f.tSeq)
-				prev.Out = []*elements.TxOut{f.out(spk, 100)}
-				order := &store.GatedOrder{SPK: hex.EncodeToString(spk), Asset: f.asset.ID, MakerAID: f.seller.AID, Fill: hex.EncodeToString(testFill), Expiry: f.tSeq}
-				if err := f.st.Update(func(st *store.State) error {
-					st.GatedOrders[order.SPK] = order
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				req["order_inputs"] = []orderInput{{Input: 0}}
 			}
-			prev.NormalizeWitness()
-			node.rawTxs[prev.TxID()] = hex.EncodeToString(prev.Serialize())
-			tx.In = []*elements.TxIn{{Prevout: elements.OutPoint{Hash: internalHash(prev.TxID())}, Sequence: 0xffffffff}}
-			tx.NormalizeWitness()
-			req["tx"] = hex.EncodeToString(tx.Serialize())
 			// Apply the limit after creating any existing lock or order.
 			if err := f.st.Update(func(st *store.State) error {
 				st.Assets[f.asset.ID].Rules = store.Rules{VelocityMaxAtoms: 50, VelocityWindowBlocks: 10}

@@ -110,12 +110,14 @@ func (s *Server) admitOrderOutputs(tx *elements.Tx, asset *store.Asset, sender *
 func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent []*elements.SpentOutput, asset *store.Asset,
 	sender *store.User, ins []orderInput, chk *checkCaller, broadcast bool, expiresAt int64, expirySig string) {
 	dry := chk != nil
+	txid := tx.TxID()
 	refuse := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 			if !dry {
+				pr = redactLiveRefusal("order-fill", sender, asset, txid, pr)
 				logRefusal("order-fill", s.st, map[string]any{"maker": sender.AID, "asset": asset.ID, "reason": pr.Reason})
 			}
-			s.answerRefusal(w, chk, "order-fill", sender, asset, tx.TxID(), pr)
+			s.answerRefusal(w, chk, "order-fill", sender, asset, txid, pr)
 			return
 		}
 		httpErr(w, 502, "%v", err)
@@ -235,7 +237,6 @@ func (s *Server) handleOrderFill(w http.ResponseWriter, tx *elements.Tx, spent [
 	}
 	// The remainder at the order's own script stays the maker's.
 	atomsOut := map[string]uint64{}
-	txid := tx.TxID()
 	move := &movement{asset: asset, sender: sender, tx: tx, admitted: map[string]*store.User{spk: sender}, txid: txid, atomsOut: atomsOut}
 	if dry {
 		if _, _, err := s.decide(move, nil); err != nil {

@@ -1066,6 +1066,7 @@ func (s *Server) handleTransferComplete(w http.ResponseWriter, r *http.Request) 
 	txid, err := s.cosignAndBroadcast(p, sender, userSigs)
 	if err != nil {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
+			pr = redactLiveRefusal("transfer-complete", sender, p.asset, p.tx.TxID(), pr)
 			logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": p.asset.ID, "reason": pr.Reason})
 			httpErr(w, 403, "%v", pr)
 			return
@@ -1402,6 +1403,17 @@ func publicRefusal(code string) string {
 	default:
 		return fmt.Sprintf("transfer refused by policy (%s)", code)
 	}
+}
+
+// Keep recipient details in the server log only. The public log and the
+// caller receive the same generic refusal.
+func redactLiveRefusal(action string, sender *store.User, asset *store.Asset, txid string, pr *PolicyRefusal) *PolicyRefusal {
+	if !isRecipientRefusal(pr.Code) {
+		return pr
+	}
+	log.Printf("cosign refused: action=%q code=%q sender=%q asset=%q txid=%q reason=%q",
+		action, pr.Code, sender.AID, asset.ID, txid, pr.Reason)
+	return &PolicyRefusal{Reason: publicRefusal(pr.Code)}
 }
 
 // Audit every refused check in the server log only.
@@ -1741,12 +1753,8 @@ func (s *Server) cosign(w http.ResponseWriter, r *http.Request, dry bool) {
 	move := &movement{asset: asset, sender: sender, tx: tx, admitted: admitted, txid: cosignTxid, atomsOut: atomsOut}
 	refused := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
-			// Keep recipient details in the server log only. The public log
-			// and the sender receive the same refusal.
-			if !dry && isRecipientRefusal(pr.Code) {
-				log.Printf("cosign refused: code=%q sender=%q asset=%q txid=%q reason=%q",
-					pr.Code, sender.AID, asset.ID, cosignTxid, pr.Reason)
-				pr = &PolicyRefusal{Reason: publicRefusal(pr.Code)}
+			if !dry {
+				pr = redactLiveRefusal("cosign", sender, asset, cosignTxid, pr)
 			}
 			logRefusal("cosign", s.st, map[string]any{"sender": sender.AID, "asset": asset.ID, "reason": pr.Reason})
 			s.answerRefusal(w, chk, "cosign", sender, asset, cosignTxid, pr)

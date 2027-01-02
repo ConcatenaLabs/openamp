@@ -525,12 +525,14 @@ func (s *Server) htlcClaim(tx *elements.Tx, spent []*elements.SpentOutput, asset
 // than adding a second. The record stops counting at T_seq unless mined.
 func (s *Server) handleHTLCClaim(w http.ResponseWriter, tx *elements.Tx, spent []*elements.SpentOutput, asset *store.Asset, sender *store.User, ins []htlcInput, chk *checkCaller) {
 	dry := chk != nil
+	txid := tx.TxID()
 	refused := func(err error) {
 		if pr, isRefusal := err.(*PolicyRefusal); isRefusal {
 			if !dry {
+				pr = redactLiveRefusal("htlc-claim", sender, asset, txid, pr)
 				logRefusal("htlc-claim", s.st, map[string]any{"seller": sender.AID, "asset": asset.ID, "reason": pr.Reason})
 			}
-			s.answerRefusal(w, chk, "htlc-claim", sender, asset, tx.TxID(), pr)
+			s.answerRefusal(w, chk, "htlc-claim", sender, asset, txid, pr)
 			return
 		}
 		httpErr(w, 502, "%v", err)
@@ -540,7 +542,6 @@ func (s *Server) handleHTLCClaim(w http.ResponseWriter, tx *elements.Tx, spent [
 		refused(err)
 		return
 	}
-	txid := tx.TxID()
 	outpoint := outpointString(tx.In[idx].Prevout)
 	move := &movement{asset: asset, sender: sender, tx: tx, txid: txid, reclaim: outpoint}
 	if dry {
